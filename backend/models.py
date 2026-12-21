@@ -43,6 +43,7 @@ class TakeResult(BaseModel):
     upscaled_video_path: Optional[str] = None
     error: Optional[str] = None
     duration_ms: Optional[int] = None
+    started_at: Optional[str] = None
 
 
 class Shot(BaseModel):
@@ -144,6 +145,7 @@ class RewritePromptRequest(BaseModel):
     picture_roles: list[str] = Field(default_factory=list)
     picture_asset_ids: list[str] = Field(default_factory=list)
     audio_roles: list[str] = Field(default_factory=list)
+    lora_names: list[str] = Field(default_factory=list)
     llm_base_url: Optional[str] = None
     llm_model: Optional[str] = None
     llm_api_key: Optional[str] = None
@@ -152,6 +154,8 @@ class RewritePromptRequest(BaseModel):
 class DownloadLoraRequest(BaseModel):
     source: str
     filename: Optional[str] = None
+    common_name: str
+    mandatory_keywords: str = ""
 
 
 class YoloShotItem(BaseModel):

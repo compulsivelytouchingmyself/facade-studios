@@ -34,6 +34,13 @@ export interface TakeResult {
   upscaled_video_url?: string;
   error?: string;
   duration_ms?: number;
+  started_at?: string;
+}
+
+export interface LoraCatalogEntry {
+  common_name: string;
+  filename: string;
+  mandatory_keywords: string;
 }
 
 export interface Shot {
@@ -115,5 +122,7 @@ export interface SystemStatus {
   active_render: { project_id: string; shot_id: string; take_id: string; state: string };
   available_unets: string[];
   available_loras: string[];
+  lora_catalog: LoraCatalogEntry[];
+  lora_catalog_path: string;
   data_root: string;
 }

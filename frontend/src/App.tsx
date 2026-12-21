@@ -32,6 +32,14 @@ function shortBucketTarget(value: string): string {
   return value.trim().replace(/^hf:\/\/buckets\//i, '');
 }
 
+function formatElapsed(startedAt?: string, now = Date.now()): string {
+  if (!startedAt) return '00:00';
+  const elapsed = Math.max(0, Math.floor((now - Date.parse(startedAt)) / 1000));
+  const minutes = Math.floor(elapsed / 60);
+  const seconds = elapsed % 60;
+  return `${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}`;
+}
+
 export default function App() {
   const [status, setStatus] = useState<SystemStatus | null>(null);
   const [projects, setProjects] = useState<Project[]>([]);
@@ -44,6 +52,8 @@ export default function App() {
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [assetRole, setAssetRole] = useState('');
   const [loraUrl, setLoraUrl] = useState('');
+  const [loraCommonName, setLoraCommonName] = useState('');
+  const [loraMandatoryKeywords, setLoraMandatoryKeywords] = useState('');
   const [downloadingLora, setDownloadingLora] = useState(false);
   const [selectedLoraToAdd, setSelectedLoraToAdd] = useState('');
   const [gpuHistory, setGpuHistory] = useState<number[]>([]);
@@ -71,11 +81,14 @@ export default function App() {
   const [yoloAlbumSlice, setYoloAlbumSlice] = useState(true);
   const [yoloAutoAssemble, setYoloAutoAssemble] = useState(true);
   const [runningYolo, setRunningYolo] = useState(false);
+  const [clockNow, setClockNow] = useState(Date.now());
   const projectRef = useRef<Project | null>(null);
   const dirtyShotIdsRef = useRef<Set<string>>(new Set());
   const autoSaveTimerRef = useRef<number | null>(null);
 
   const activeShot = project?.shots.find((s) => s.id === activeShotId) || project?.shots[0] || null;
+  const loraCommonNameForFile = (filename: string) =>
+    status?.lora_catalog?.find((entry) => entry.filename === filename)?.common_name || filename;
 
   useEffect(() => {
     projectRef.current = project;
@@ -147,6 +160,11 @@ export default function App() {
     }, 3000);
     return () => clearInterval(timer);
   }, [project?.id]);
+
+  useEffect(() => {
+    const clock = window.setInterval(() => setClockNow(Date.now()), 1000);
+    return () => window.clearInterval(clock);
+  }, []);
 
   const handleCreateProject = async () => {
     if (!newProjName.trim()) return;
@@ -246,6 +264,7 @@ export default function App() {
         picture_roles: picRoles,
         picture_asset_ids: activeShot.picture_asset_ids,
         audio_roles: audRoles,
+        lora_names: activeShot.loras.filter((lora) => lora.enabled).map((lora) => lora.name),
       });
       const updated = { ...activeShot, sections: res.sections, raw_prompt: res.compiled_prompt };
       updateActiveShot({ sections: res.sections, raw_prompt: res.compiled_prompt });
@@ -370,11 +389,17 @@ export default function App() {
     `/media/projects/${project?.id}/assets/${encodeURIComponent(filename)}`;
 
   const handleDownloadLora = async (attachToActiveShot = false) => {
-    if (!loraUrl.trim()) return;
+    if (!loraUrl.trim() || !loraCommonName.trim()) return;
+    if (!/^[A-Za-z0-9._-]+$/.test(loraCommonName.trim())) {
+      setErrorMsg('LoRA common name can use letters, numbers, periods, underscores, and hyphens, but no spaces.');
+      return;
+    }
     setDownloadingLora(true);
     try {
-      const res = await api.downloadLora(loraUrl.trim());
+      const res = await api.downloadLora(loraUrl.trim(), loraCommonName.trim(), loraMandatoryKeywords.trim());
       setLoraUrl('');
+      setLoraCommonName('');
+      setLoraMandatoryKeywords('');
       if (attachToActiveShot && activeShot && res.lora_name) {
         const exists = activeShot.loras.some((l) => l.name === res.lora_name);
         if (!exists) {
@@ -461,16 +486,24 @@ export default function App() {
     setYoloShots((prev) => {
       const replaceStarter = prev.length === 1 && !prev[0].idea.trim();
       const base = replaceStarter ? [] : prev;
-      const imported: YoloShotDraft[] = lines.map((line, i) => ({
-        id: `y-${Date.now()}-${i}-${Math.random().toString(36).slice(2, 6)}`,
-        title: `YOLO Shot ${base.length + i + 1}`,
-        idea: line,
-        duration_sec: 12,
-        lora_name: '',
-        lora_strength: 1.0,
-        picture_asset_ids: [],
-        audio_asset_ids: [],
-      }));
+      const imported: YoloShotDraft[] = lines.map((line, i) => {
+        const separatorAt = line.lastIndexOf('/////');
+        const prompt = separatorAt >= 0 ? line.slice(0, separatorAt).trim() : line;
+        const commonName = separatorAt >= 0 ? line.slice(separatorAt + 5).trim().toLowerCase() : '';
+        const catalogEntry = (status?.lora_catalog || []).find(
+          (entry) => entry.common_name.toLowerCase() === commonName,
+        );
+        return {
+          id: `y-${Date.now()}-${i}-${Math.random().toString(36).slice(2, 6)}`,
+          title: `YOLO Shot ${base.length + i + 1}`,
+          idea: prompt,
+          duration_sec: 12,
+          lora_name: catalogEntry?.filename || '',
+          lora_strength: 1.0,
+          picture_asset_ids: [],
+          audio_asset_ids: [],
+        };
+      });
       return [...base, ...imported];
     });
     e.target.value = '';
@@ -830,6 +863,9 @@ export default function App() {
                     </button>
                   </div>
                 </div>
+                <p className="text-[11px] text-zinc-500">
+                  One prompt per line. Add <span className="font-mono text-amber-300">/////CommonName</span> to select a cataloged LoRA; unknown names are skipped.
+                </p>
 
                 <div className="space-y-3">
                   {yoloShots.map((ys, idx) => (
@@ -861,10 +897,9 @@ export default function App() {
                         )}
                       </div>
 
-                      <textarea
-                        rows={2}
+                      <input
                         className="w-full bg-zinc-950 border border-zinc-800 rounded p-2 text-xs"
-                        placeholder={`Shot ${idx + 1} prompt idea (auto-enhanced before render; overlaps from ${idx === 0 ? 'fresh start' : `Shot #${idx}`})…`}
+                        placeholder={`Shot ${idx + 1} prompt idea/////OptionalLoraName`}
                         value={ys.idea}
                         onChange={(e) => updateYoloShot(ys.id, { idea: e.target.value })}
                       />
@@ -877,8 +912,8 @@ export default function App() {
                             onChange={(e) => updateYoloShot(ys.id, { lora_name: e.target.value })}
                           >
                             <option value="">No LoRA</option>
-                            {(status?.available_loras || []).map((l) => (
-                              <option key={l} value={l}>{l}</option>
+                            {(status?.lora_catalog || []).map((entry) => (
+                              <option key={entry.filename} value={entry.filename}>{entry.common_name}</option>
                             ))}
                           </select>
                           <input
@@ -1038,8 +1073,8 @@ export default function App() {
                           onChange={(e) => handleAttachExistingLora(e.target.value)}
                         >
                           <option value="">+ Add installed LoRA to this shot…</option>
-                          {(status?.available_loras || []).map((l) => (
-                            <option key={l} value={l}>{l}</option>
+                          {(status?.lora_catalog || []).map((entry) => (
+                            <option key={entry.filename} value={entry.filename}>{entry.common_name}</option>
                           ))}
                         </select>
                       </div>
@@ -1057,7 +1092,7 @@ export default function App() {
                                 updateActiveShot({ loras: next });
                               }}
                             />
-                            <span className="truncate flex-1 font-mono text-[11px]">{lora.name}</span>
+                            <span className="truncate flex-1 font-mono text-[11px]" title={lora.name}>{loraCommonNameForFile(lora.name)}</span>
                             <input
                               type="number" min={0} max={2} step={0.05}
                               className="w-16 bg-zinc-900 border border-zinc-700 rounded px-1.5 py-0.5 text-right"
@@ -1154,13 +1189,16 @@ export default function App() {
                     {activeShot.takes.map((take, idx) => (
                       <div
                         key={take.id}
-                        className={`p-2.5 rounded-lg border bg-zinc-900 space-y-2 ${
+                        className={`relative p-2.5 rounded-lg border bg-zinc-900 space-y-2 ${
                           activeShot.approved_take_id === take.id ? 'border-emerald-500' : 'border-zinc-800'
                         }`}
                       >
-                        <div className="flex items-center justify-between text-xs">
-                          <span className="font-medium">Take {idx + 1} (seed {take.seed})</span>
-                          <span className="flex items-center gap-1.5 text-zinc-400">
+                        <div className="grid grid-cols-3 items-center gap-2 text-xs">
+                          <span className="truncate font-medium" title={`seed ${take.seed}`}>Take {idx + 1} (seed {take.seed})</span>
+                          <span className="text-center font-mono text-sm font-semibold tabular-nums text-amber-300">
+                            {take.status === 'running' ? formatElapsed(take.started_at, clockNow) : ''}
+                          </span>
+                          <span className="flex items-center justify-end gap-1.5 text-zinc-400">
                             <span className={take.status === 'failed' ? 'text-rose-400' : ''}>
                               {take.status}{take.duration_ms ? ` · ${(take.duration_ms / 1000).toFixed(1)}s` : ''}
                             </span>
@@ -1308,23 +1346,42 @@ export default function App() {
                   value={loraUrl}
                   onChange={(e) => setLoraUrl(e.target.value)}
                 />
+              </div>
+              <div className="grid grid-cols-2 gap-1.5">
+                <input
+                  className="bg-zinc-950 border border-zinc-800 rounded px-2 py-1 text-xs"
+                  placeholder="Common name (no spaces)"
+                  value={loraCommonName}
+                  onChange={(e) => setLoraCommonName(e.target.value.replace(/\s+/g, ''))}
+                />
+                <input
+                  className="bg-zinc-950 border border-zinc-800 rounded px-2 py-1 text-xs"
+                  placeholder="Mandatory keywords"
+                  value={loraMandatoryKeywords}
+                  onChange={(e) => setLoraMandatoryKeywords(e.target.value)}
+                />
+              </div>
+              <div className="flex items-center justify-between gap-2">
+                <span className="truncate text-[10px] text-zinc-600" title={status?.lora_catalog_path}>
+                  Catalog: {status?.lora_catalog_path || 'LoRA directory/LORA_CATALOG.md'}
+                </span>
                 <button
                   onClick={() => handleDownloadLora(true)}
-                  disabled={downloadingLora}
+                  disabled={downloadingLora || !loraUrl.trim() || !loraCommonName.trim()}
                   className="px-2.5 py-1 rounded bg-sky-600 hover:bg-sky-500 text-xs font-medium"
                 >
                   {downloadingLora ? '…' : 'Save'}
                 </button>
               </div>
               <div className="text-[11px] text-zinc-400 space-y-1 max-h-32 overflow-y-auto">
-                {(status?.available_loras || []).map((l) => (
+                {(status?.lora_catalog || []).map((entry) => (
                   <button
-                    key={l}
-                    onClick={() => handleAttachExistingLora(l)}
+                    key={entry.filename}
+                    onClick={() => handleAttachExistingLora(entry.filename)}
                     className="w-full text-left truncate px-2 py-1 rounded bg-zinc-900 hover:bg-zinc-800 border border-zinc-800"
                     title="Click to attach to active shot"
                   >
-                    + {l}
+                    + {entry.common_name}{entry.mandatory_keywords ? ` · ${entry.mandatory_keywords}` : ''}
                   </button>
                 ))}
               </div>

@@ -11,7 +11,9 @@ The repository is a public snapshot of the working GB10 studio. Model weights, r
 - Retry that resumes the failed YOLO shot and then continues through the remaining chain.
 - A project-wide direction field injected before each shot prompt and before prompt expansion.
 - A local multimodal H3 prompt rewriter powered by the Qwen3.8 27B Ref2VA GGUF.
+- A Markdown-backed LoRA catalog with space-free common names and mandatory prompt keywords. YOLO lists can select one inline with `prompt/////CommonName`; unknown names are skipped without stopping the chain.
 - Per-shot LoRA selection and a reusable browser-side reference-image library.
+- A persisted live elapsed timer on the take that is actually rendering.
 - Audio chunk playback at the shot level, reference-audio preservation instructions, and overlapping continuation.
 - Incremental Hugging Face bucket backup after generation batches, plus full-Studio **Sync Now** backup.
 - Persistent projects and a clickable running-job indicator.
@@ -91,4 +93,3 @@ The Studio supplies the `hf://buckets/` prefix. **Sync Now** backs up the comple
 ## Upstream projects and models
 
 Facade Studios orchestrates ComfyUI, community H3 nodes, MiniMax H3 weights, the TriPRISM TurboFusion finetune, and the LightX2V/pytraveler H3 prompt rewriter. Those projects and model files retain their own licenses and terms. Review and accept the applicable upstream terms before downloading or using them.
-

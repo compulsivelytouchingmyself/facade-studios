@@ -96,6 +96,7 @@ export const api = {
     picture_roles: string[];
     picture_asset_ids: string[];
     audio_roles: string[];
+    lora_names: string[];
   }) =>
     jsonFetch<{ sections: ShotSections; compiled_prompt: string; source: string }>('/api/prompt/rewrite', {
       method: 'POST',
@@ -146,10 +147,15 @@ export const api = {
   assembleFeature: (projectId: string) =>
     jsonFetch<Project>(`/api/projects/${projectId}/assemble`, { method: 'POST' }),
 
-  downloadLora: (source: string, filename?: string) =>
-    jsonFetch<{ status: string; lora_name: string }>('/api/loras/download', {
+  downloadLora: (source: string, commonName: string, mandatoryKeywords: string, filename?: string) =>
+    jsonFetch<{ status: string; lora_name: string; common_name: string; mandatory_keywords: string }>('/api/loras/download', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ source, filename: filename || null }),
+      body: JSON.stringify({
+        source,
+        filename: filename || null,
+        common_name: commonName,
+        mandatory_keywords: mandatoryKeywords,
+      }),
     }),
 };

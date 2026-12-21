@@ -1,0 +1,142 @@
+"""Human-readable LoRA catalog and YOLO common-name resolution."""
+
+from __future__ import annotations
+
+import os
+import re
+from dataclasses import dataclass
+from pathlib import Path
+
+
+COMMON_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+YOLO_LORA_SEPARATOR = "/////"
+
+
+@dataclass(frozen=True)
+class CatalogEntry:
+    common_name: str
+    filename: str
+    mandatory_keywords: str = ""
+
+
+def validate_common_name(value: str) -> str:
+    name = value.strip()
+    if not name or not COMMON_NAME_RE.fullmatch(name):
+        raise ValueError("Common name may contain only letters, numbers, periods, underscores, and hyphens (no spaces).")
+    return name
+
+
+def split_yolo_lora_directive(line: str) -> tuple[str, str]:
+    """Split `prompt/////CommonName`; malformed/empty suffixes remain harmless."""
+    prompt, separator, common_name = line.rpartition(YOLO_LORA_SEPARATOR)
+    if not separator:
+        return line.strip(), ""
+    return prompt.strip(), common_name.strip()
+
+
+def _single_line(value: str) -> str:
+    return " ".join(value.replace("|", "\\|").split())
+
+
+def read_catalog(path: Path) -> list[CatalogEntry]:
+    if not path.is_file():
+        return []
+    entries: list[CatalogEntry] = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if not line.startswith("|") or line.startswith("|---") or "Common Name" in line:
+            continue
+        cells = [cell.strip().replace("\\|", "|") for cell in re.split(r"(?<!\\)\|", line)[1:-1]]
+        if len(cells) != 3:
+            continue
+        common_name, filename, keywords = cells
+        try:
+            common_name = validate_common_name(common_name.strip("`"))
+        except ValueError:
+            continue
+        entries.append(CatalogEntry(common_name, filename.strip("`"), keywords))
+    return entries
+
+
+def write_catalog(path: Path, entries: list[CatalogEntry]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    ordered = sorted(entries, key=lambda item: item.common_name.casefold())
+    lines = [
+        "# Facade Studios LoRA Catalog",
+        "",
+        "This is the human-readable source of truth for LoRA common names and prompt keywords.",
+        "Common names contain no spaces and may be used in YOLO shot lists as `prompt/////CommonName`.",
+        "",
+        "| Common Name | Safetensors File | Mandatory Keywords |",
+        "|---|---|---|",
+    ]
+    for entry in ordered:
+        lines.append(
+            f"| `{_single_line(entry.common_name)}` | `{_single_line(entry.filename)}` | {_single_line(entry.mandatory_keywords)} |"
+        )
+    lines.append("")
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text("\n".join(lines), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _derived_common_name(filename: str, used: set[str]) -> str:
+    base = re.sub(r"[^A-Za-z0-9._-]+", "-", Path(filename).stem).strip("-._") or "Lora"
+    candidate = base
+    suffix = 2
+    while candidate.casefold() in used:
+        candidate = f"{base}-{suffix}"
+        suffix += 1
+    return candidate
+
+
+def sync_catalog(path: Path, loras_root: Path) -> list[CatalogEntry]:
+    """Add safe, blank-keyword names for pre-catalog files without deleting user entries."""
+    entries = read_catalog(path)
+    known_files = {entry.filename.casefold() for entry in entries}
+    used = {entry.common_name.casefold() for entry in entries}
+    changed = False
+    if loras_root.is_dir():
+        for file_path in sorted(loras_root.rglob("*.safetensors")):
+            filename = file_path.relative_to(loras_root).as_posix()
+            if filename.casefold() in known_files:
+                continue
+            common_name = _derived_common_name(filename, used)
+            entries.append(CatalogEntry(common_name, filename, ""))
+            known_files.add(filename.casefold())
+            used.add(common_name.casefold())
+            changed = True
+    if changed or not path.is_file():
+        write_catalog(path, entries)
+    return entries
+
+
+def upsert_catalog_entry(path: Path, entry: CatalogEntry) -> list[CatalogEntry]:
+    name = validate_common_name(entry.common_name)
+    entries = read_catalog(path)
+    conflict = next(
+        (item for item in entries if item.common_name.casefold() == name.casefold() and item.filename != entry.filename),
+        None,
+    )
+    if conflict:
+        raise ValueError(f"Common name {name!r} is already assigned to {conflict.filename}.")
+    entries = [
+        item for item in entries
+        if item.common_name.casefold() != name.casefold() and item.filename.casefold() != entry.filename.casefold()
+    ]
+    entries.append(CatalogEntry(name, entry.filename, _single_line(entry.mandatory_keywords)))
+    write_catalog(path, entries)
+    return entries
+
+
+def resolve_common_name(entries: list[CatalogEntry], common_name: str) -> CatalogEntry | None:
+    needle = common_name.strip().casefold()
+    return next((entry for entry in entries if entry.common_name.casefold() == needle), None)
+
+
+def mandatory_keywords_for_files(entries: list[CatalogEntry], filenames: list[str]) -> str:
+    wanted = {name.casefold() for name in filenames}
+    values: list[str] = []
+    for entry in entries:
+        if entry.filename.casefold() in wanted and entry.mandatory_keywords and entry.mandatory_keywords not in values:
+            values.append(entry.mandatory_keywords)
+    return ", ".join(values)

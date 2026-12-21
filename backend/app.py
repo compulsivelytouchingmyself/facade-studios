@@ -54,12 +54,23 @@ from models import (
     UpdateProjectSettingsRequest,
     YoloRunRequest,
 )
+from lora_catalog import (
+    CatalogEntry,
+    mandatory_keywords_for_files,
+    resolve_common_name,
+    split_yolo_lora_directive,
+    sync_catalog,
+    upsert_catalog_entry,
+    validate_common_name,
+)
 from prompt_rewriter import compile_sections_to_prompt, enforce_exclusive_audio, rewrite_prompt
 
 
 DATA_ROOT = Path(os.environ.get("H3_DATA_ROOT", "/workspace/h3_studio_data")).expanduser()
 PROJECTS_DIR = DATA_ROOT / "projects"
 FRONTEND_DIST = Path(__file__).resolve().parent.parent / "frontend" / "dist"
+LORAS_ROOT = COMFY_DIR / "models" / "loras"
+LORA_CATALOG_PATH = LORAS_ROOT / "LORA_CATALOG.md"
 
 render_queue: asyncio.Queue[dict] = asyncio.Queue()
 cancelled_shots: set[str] = set()
@@ -77,6 +88,17 @@ def _with_project_prompt(proj: Project, handwritten_prompt: str) -> str:
     if not project_prompt:
         return shot_prompt
     return f"PROJECT-WIDE DIRECTION:\n{project_prompt}\n\nSHOT REQUEST:\n{shot_prompt}"
+
+
+def _catalog_entries() -> list[CatalogEntry]:
+    return sync_catalog(LORA_CATALOG_PATH, LORAS_ROOT)
+
+
+def _with_lora_keywords(prompt: str, lora_names: list[str]) -> str:
+    keywords = mandatory_keywords_for_files(_catalog_entries(), lora_names)
+    if not keywords:
+        return prompt
+    return f"{prompt.strip()}\n\nMandatory Lora Keywords: {keywords}"
 
 
 def _project_dir(project_id: str) -> Path:
@@ -265,6 +287,7 @@ async def _render_single_shot(project_id: str, shot_id: str) -> Optional[str]:
             continue
 
         take.status = "running"
+        take.started_at = _now_iso()
         save_project(proj)
         active_render_info.update({
             "project_id": project_id,
@@ -392,7 +415,10 @@ async def _run_yolo_batch(project_id: str, shot_ids: list[str], auto_assemble: b
             })
             try:
                 sections, compiled, _source = await rewrite_prompt(
-                    idea=_with_project_prompt(proj, idea),
+                    idea=_with_project_prompt(
+                        proj,
+                        _with_lora_keywords(idea, [lora.name for lora in shot.loras if lora.enabled]),
+                    ),
                     task="ref2av",
                     duration_sec=shot.duration_sec,
                     aspect_ratio=shot.aspect_ratio,
@@ -485,6 +511,7 @@ async def _render_worker() -> None:
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     PROJECTS_DIR.mkdir(parents=True, exist_ok=True)
+    _catalog_entries()
     worker = asyncio.create_task(_render_worker())
     yield
     worker.cancel()
@@ -515,6 +542,7 @@ async def system_status():
         for p in loras_root.rglob("*.safetensors")
         if _is_valid_safetensors(p)
     ) if loras_root.is_dir() else []
+    catalog = _catalog_entries()
     return {
         "comfy": comfy,
         "gpu": _probe_gpu_stats(),
@@ -522,6 +550,15 @@ async def system_status():
         "active_render": active_render_info,
         "available_unets": available_unets,
         "available_loras": available_loras,
+        "lora_catalog": [
+            {
+                "common_name": entry.common_name,
+                "filename": entry.filename,
+                "mandatory_keywords": entry.mandatory_keywords,
+            }
+            for entry in catalog
+        ],
+        "lora_catalog_path": str(LORA_CATALOG_PATH),
         "data_root": str(DATA_ROOT),
     }
 
@@ -763,7 +800,10 @@ async def api_rewrite_prompt(req: RewritePromptRequest):
             if asset and Path(asset.path).is_file():
                 picture_paths.append(asset.path)
     sections, compiled, source = await rewrite_prompt(
-        idea=_with_project_prompt(project, req.idea) if project else req.idea,
+        idea=(
+            _with_project_prompt(project, _with_lora_keywords(req.idea, req.lora_names))
+            if project else _with_lora_keywords(req.idea, req.lora_names)
+        ),
         task=req.task,
         duration_sec=req.duration_sec,
         aspect_ratio=req.aspect_ratio,
@@ -848,7 +888,12 @@ async def queue_yolo_run(project_id: str, req: YoloRunRequest):
     for i, item in enumerate(req.shots):
         sid = f"shot-{uuid.uuid4().hex[:8]}"
         dur = min(15.0, max(2.0, float(item.duration_sec)))
-        loras = [LoraConfig(name=item.lora_name, strength=item.lora_strength, enabled=True)] if item.lora_name else []
+        idea, inline_common_name = split_yolo_lora_directive(item.idea)
+        selected_lora = item.lora_name.strip()
+        if inline_common_name:
+            catalog_entry = resolve_common_name(_catalog_entries(), inline_common_name)
+            selected_lora = catalog_entry.filename if catalog_entry else ""
+        loras = [LoraConfig(name=selected_lora, strength=item.lora_strength, enabled=True)] if selected_lora else []
         shot = Shot(
             id=sid,
             index=base_idx + i,
@@ -864,9 +909,9 @@ async def queue_yolo_run(project_id: str, req: YoloRunRequest):
             picture_asset_ids=list(item.picture_asset_ids),
             audio_asset_ids=list(item.audio_asset_ids),
             use_album_slice=req.use_album_slice,
-            raw_prompt=item.idea.strip(),
+            raw_prompt=idea,
             yolo_batch_id=batch_id,
-            yolo_original_prompt=item.idea.strip(),
+            yolo_original_prompt=idea,
             yolo_auto_assemble=req.auto_assemble,
             takes=[TakeResult(id=f"yolo-{uuid.uuid4().hex[:6]}", seed=random.randint(1, 2**31 - 1), status="queued")],
             status="rendering",
@@ -1101,11 +1146,22 @@ async def _resolve_lora_download_url(source: str) -> tuple[str, str, dict[str, s
 async def download_lora(req: DownloadLoraRequest):
     loras_dir = COMFY_DIR / "models" / "loras" / "h3_studio"
     loras_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        common_name = validate_common_name(req.common_name)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     src, suggested_name, headers = await _resolve_lora_download_url(req.source)
 
     fname = req.filename or suggested_name or src.split("?")[0].rstrip("/").split("/")[-1]
     if not fname.endswith(".safetensors"):
         fname += ".safetensors"
+    lora_name = f"h3_studio/{fname}"
+    existing_name = resolve_common_name(_catalog_entries(), common_name)
+    if existing_name and existing_name.filename.casefold() != lora_name.casefold():
+        raise HTTPException(
+            status_code=400,
+            detail=f"Common name {common_name!r} is already assigned to {existing_name.filename}.",
+        )
     dst = loras_dir / fname
     tmp = loras_dir / f".{fname}.tmp"
     async with httpx.AsyncClient(follow_redirects=True, timeout=600.0) as client:
@@ -1127,7 +1183,22 @@ async def download_lora(req: DownloadLoraRequest):
             detail="Downloaded file is not a valid .safetensors binary (header check failed).",
         )
     os.replace(tmp, dst)
-    return {"status": "ok", "lora_name": f"h3_studio/{fname}", "path": str(dst)}
+    try:
+        upsert_catalog_entry(
+            LORA_CATALOG_PATH,
+            CatalogEntry(common_name, lora_name, req.mandatory_keywords),
+        )
+    except ValueError as exc:
+        dst.unlink(missing_ok=True)
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {
+        "status": "ok",
+        "lora_name": lora_name,
+        "common_name": common_name,
+        "mandatory_keywords": req.mandatory_keywords,
+        "catalog_path": str(LORA_CATALOG_PATH),
+        "path": str(dst),
+    }
 
 
 if FRONTEND_DIST.is_dir():
