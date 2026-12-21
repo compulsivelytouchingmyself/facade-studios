@@ -1,0 +1,380 @@
+"""Headless ComfyUI API client and MiniMax-H3 graph builder for GB10."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import shutil
+import subprocess
+import time
+import uuid
+from pathlib import Path
+from typing import Any, Optional
+
+import httpx
+
+
+COMFY_URL = os.environ.get("H3_COMFY_URL", "http://127.0.0.1:8188").rstrip("/")
+COMFY_DIR = Path(os.environ.get("H3_COMFY_DIR", "/workspace/ComfyUI")).expanduser()
+COMFY_INPUT_DIR = COMFY_DIR / "input"
+COMFY_OUTPUT_DIR = COMFY_DIR / "output"
+
+
+def h3_frame_count(seconds: float, fps: int = 24) -> int:
+    """Compute valid MiniMax-H3 frame count: 5 + 17*k (minimum 5)."""
+    raw = max(5, round(float(seconds) * fps))
+    rem = (raw - 5) % 17
+    if rem != 0:
+        raw += (17 - rem)
+    return raw
+
+
+def resolution_from_mp(megapixels: float, aspect_ratio: str) -> tuple[int, int]:
+    """Snap width/height to multiples of 32 for the requested MP and aspect ratio."""
+    ratios = {
+        "16:9 (Widescreen)": 16 / 9,
+        "9:16 (Portrait Widescreen)": 9 / 16,
+        "21:9 (Ultrawide)": 21 / 9,
+        "1:1 (Square)": 1.0,
+        "4:3 (Standard)": 4 / 3,
+        "3:4 (Portrait Standard)": 3 / 4,
+    }
+    r = ratios.get(aspect_ratio, 16 / 9)
+    target_px = max(0.2, float(megapixels)) * 1_000_000
+    w = int(round((target_px * r) ** 0.5 / 32.0)) * 32
+    h = int(round((target_px / r) ** 0.5 / 32.0)) * 32
+    return max(256, w), max(256, h)
+
+
+async def comfy_health() -> dict[str, Any]:
+    """Check if headless ComfyUI is reachable and return system_stats."""
+    try:
+        async with httpx.AsyncClient(timeout=4.0) as client:
+            resp = await client.get(f"{COMFY_URL}/system_stats")
+            resp.raise_for_status()
+            return {"online": True, "stats": resp.json()}
+    except Exception as exc:
+        return {"online": False, "error": str(exc)}
+
+
+async def interrupt_comfy() -> None:
+    """Interrupt any running ComfyUI execution and clear pending ComfyUI queue."""
+    try:
+        async with httpx.AsyncClient(timeout=5.0) as client:
+            await client.post(f"{COMFY_URL}/interrupt")
+            await client.post(f"{COMFY_URL}/queue", json={"clear": True})
+    except Exception:
+        pass
+
+
+async def comfy_object_info(node_name: Optional[str] = None) -> dict[str, Any]:
+    url = f"{COMFY_URL}/object_info/{node_name}" if node_name else f"{COMFY_URL}/object_info"
+    async with httpx.AsyncClient(timeout=10.0) as client:
+        resp = await client.get(url)
+        resp.raise_for_status()
+        return resp.json()
+
+
+def stage_file_to_comfy_input(src_path: str | Path, subdir: str = "h3_studio") -> str:
+    """Copy a local asset into ComfyUI/input/<subdir>/ and return its relative name."""
+    src = Path(src_path)
+    target_dir = COMFY_INPUT_DIR / subdir
+    target_dir.mkdir(parents=True, exist_ok=True)
+    dst = target_dir / src.name
+    if not dst.exists() or dst.stat().st_size != src.stat().st_size:
+        shutil.copy2(src, dst)
+    return f"{subdir}/{src.name}"
+
+
+def slice_audio_ffmpeg(src_audio: Path, dst_wav: Path, start_sec: float, duration_sec: float) -> Path:
+    """Extract an exact audio slice from the album track as 48kHz stereo WAV."""
+    dst_wav.parent.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        "ffmpeg", "-y",
+        "-ss", f"{max(0.0, start_sec):.3f}",
+        "-t", f"{max(0.5, duration_sec):.3f}",
+        "-i", str(src_audio),
+        "-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le",
+        str(dst_wav),
+    ]
+    subprocess.run(cmd, check=True, capture_output=True)
+    return dst_wav
+
+
+def extract_last_frame_ffmpeg(video_path: Path, frame_path: Path) -> Path:
+    frame_path.parent.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        "ffmpeg", "-y", "-sseof", "-0.08",
+        "-i", str(video_path), "-frames:v", "1", str(frame_path),
+    ]
+    subprocess.run(cmd, check=True, capture_output=True)
+    return frame_path
+
+
+def extract_tail_clip_ffmpeg(video_path: Path, dst_clip: Path, tail_frames: int, fps: int = 24) -> Path:
+    """Extract the exact last `tail_frames` from a video for seamless continuation."""
+    dst_clip.parent.mkdir(parents=True, exist_ok=True)
+    tail_sec = tail_frames / float(fps)
+    cmd = [
+        "ffmpeg", "-y",
+        "-sseof", f"-{tail_sec:.4f}",
+        "-i", str(video_path),
+        "-c:v", "libx264", "-crf", "12", "-pix_fmt", "yuv420p",
+        "-c:a", "pcm_s16le",
+        str(dst_clip),
+    ]
+    subprocess.run(cmd, check=True, capture_output=True)
+    return dst_clip
+
+
+def build_h3_workflow_graph(
+    *,
+    prompt_text: str,
+    seed: int,
+    width: int,
+    height: int,
+    frames: int,
+    steps: int,
+    sampler: str,
+    scheduler: str,
+    model_name: str,
+    use_sparse_attention: bool,
+    loras: list[dict[str, Any]],
+    picture_rel_paths: list[str],
+    audio_rel_paths: list[str],
+    filename_prefix: str,
+    continuation_video_rel: Optional[str] = None,
+    overlap_frames: int = 39,
+    audio_loader_type: str = "VHS_LoadAudioUpload",
+) -> dict[str, Any]:
+    """Construct a headless ComfyUI API workflow graph for MiniMax-H3 REF2AV."""
+    g: dict[str, Any] = {}
+    nid = 1
+
+    def add(class_type: str, inputs: dict[str, Any]) -> str:
+        nonlocal nid
+        key = str(nid)
+        nid += 1
+        g[key] = {"class_type": class_type, "inputs": inputs}
+        return key
+
+    # 1. Core model loaders (pinned in GB10 unified memory via --highvram)
+    unet_node = add("UNETLoader", {"unet_name": model_name, "weight_dtype": "default"})
+    clip_node = add("CLIPLoader", {
+        "clip_name": "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
+        "type": "minimax",
+        "device": "default",
+    })
+    vvae_node = add("VAELoader", {"vae_name": "minimax_h3_video_vae_int8_convrot.safetensors"})
+    avae_node = add("VAELoader", {"vae_name": "minimax_h3_audio_vae_fp32.safetensors"})
+
+    model_out = [unet_node, 0]
+
+    # Optional LoRA chain
+    for lora in loras:
+        if lora.get("enabled") and lora.get("name"):
+            lnode = add("LoraLoaderModelOnly", {
+                "model": model_out,
+                "lora_name": lora["name"],
+                "strength_model": float(lora.get("strength", 1.0)),
+            })
+            model_out = [lnode, 0]
+
+    # Sigma shift (H3 default 12 / 3)
+    shift_node = add("MiniMaxH3SigmaShift", {
+        "model": model_out,
+        "shift_video": 12.0,
+        "shift_audio": 3.0,
+    })
+    model_out = [shift_node, 0]
+
+    # Optional BlockSparseAttention (SLA)
+    if use_sparse_attention:
+        attn_node = add("BlockSparseAttention", {
+            "model": model_out,
+            "selection": "sla",
+            "selection.keep_percent": 20,
+            "start_percent": 0.2,
+            "end_percent": 1.0,
+            "dense_blocks": "",
+            "min_tokens": 12288,
+            "extra_tokens": 256,
+            "sink_conditioning": "exact_kv_and_rows",
+            "verbose": False,
+        })
+        model_out = [attn_node, 0]
+
+    # 2. Load reference pictures (<Picture 1..9>) and audios (<Audio 1..3>)
+    ref_inputs: dict[str, Any] = {
+        "clip": [clip_node, 0],
+        "prompt": prompt_text,
+        "width": width,
+        "height": height,
+        "length": frames,
+        "ref_image_size": "max",
+        "vae": [vvae_node, 0],
+        "audio_vae": [avae_node, 0],
+    }
+
+    for idx, pic_rel in enumerate(picture_rel_paths[:9]):
+        img_node = add("LoadImage", {"image": pic_rel})
+        ref_inputs[f"ref_images.ref_image_{idx}"] = [img_node, 0]
+
+    for idx, aud_rel in enumerate(audio_rel_paths[:3]):
+        if audio_loader_type == "LoadAudio":
+            aud_node = add("LoadAudio", {"audio": aud_rel})
+        else:
+            aud_node = add("VHS_LoadAudioUpload", {
+                "audio": aud_rel,
+                "start_time": 0,
+                "duration": 0,
+            })
+        ref_inputs[f"ref_audios.ref_audio_{idx}"] = [aud_node, 0]
+
+    ref2v_node = add("MiniMaxH3ReferenceToVideo", ref_inputs)
+    cond_out = [ref2v_node, 0]
+    latent_out = [ref2v_node, 1]
+
+    # 3. Seamless video continuation via tail overlap + H3ApplyEditMask
+    if continuation_video_rel:
+        load_vid = add("VHS_LoadVideo", {
+            "video": continuation_video_rel,
+            "force_rate": 24,
+            "custom_width": width,
+            "custom_height": height,
+            "frame_load_cap": overlap_frames,
+            "skip_first_frames": 0,
+            "select_every_nth": 1,
+        })
+        empty_av = add("EmptyMiniMaxH3LatentAV", {
+            "width": width,
+            "height": height,
+            "length": frames,
+        })
+        non_overlap = max(1, frames - overlap_frames)
+        fade_last_frame = max(1, overlap_frames - 1)
+        fade_mask = add("CreateFadeMaskAdvanced", {
+            "points_string": f"0:(0.0),\n{fade_last_frame}:(1.0)",
+            "invert": False,
+            "frames": overlap_frames,
+            "width": 32,
+            "height": 32,
+            "interpolation": "ease_in",
+        })
+        white_img = add("EmptyImage", {
+            "width": 32,
+            "height": 32,
+            "batch_size": non_overlap,
+            "color": 16777215,
+        })
+        white_mask = add("ImageToMask", {"image": [white_img, 0], "channel": "red"})
+        concat_mask = add("MaskBatchMulti", {
+            "inputcount": 2,
+            "mask_1": [fade_mask, 0],
+            "mask_2": [white_mask, 0],
+        })
+        edit_mask = add("H3ApplyEditMask", {
+            "latent": [empty_av, 0],
+            "vae": [vvae_node, 0],
+            "source_video": [load_vid, 0],
+            "mask": [concat_mask, 0],
+            "overlap_frames": overlap_frames,
+        })
+        latent_out = [edit_mask, 0]
+        # Audio guide on overlap if continuation video has audio
+        add_guide = add("MiniMaxH3AddGuide", {
+            "positive": cond_out,
+            "latent": latent_out,
+            "vae": [vvae_node, 0],
+            "audio_vae": [avae_node, 0],
+            "audio": [load_vid, 2],
+            "frame_idx": 0,
+        })
+        cond_out = [add_guide, 0]
+
+    # 4. Sampling
+    noise_node = add("RandomNoise", {"noise_seed": int(seed)})
+    guider_node = add("BasicGuider", {"model": model_out, "conditioning": cond_out})
+    sampler_node = add("KSamplerSelect", {"sampler_name": sampler})
+    # TriPRISM's documented ``beta57`` schedule is ComfyUI's beta scheduler
+    # with an explicit alpha/beta shape, not a registered BasicScheduler name.
+    if scheduler == "beta57":
+        sched_node = add("BetaSamplingScheduler", {
+            "model": model_out,
+            "steps": int(steps),
+            "alpha": 0.5,
+            "beta": 0.7,
+        })
+    else:
+        sched_node = add("BasicScheduler", {
+            "model": model_out,
+            "scheduler": scheduler,
+            "steps": int(steps),
+            "denoise": 1.0,
+        })
+    adv_sampler = add("SamplerCustomAdvanced", {
+        "noise": [noise_node, 0],
+        "guider": [guider_node, 0],
+        "sampler": [sampler_node, 0],
+        "sigmas": [sched_node, 0],
+        "latent_image": latent_out,
+    })
+
+    # 5. Decode & Save MP4
+    v_decode = add("VAEDecode", {"samples": [adv_sampler, 0], "vae": [vvae_node, 0]})
+    a_decode = add("VAEDecodeAudio", {"samples": [adv_sampler, 0], "vae": [avae_node, 0]})
+    add("VHS_VideoCombine", {
+        "images": [v_decode, 0],
+        "audio": [a_decode, 0],
+        "frame_rate": 24,
+        "loop_count": 0,
+        "filename_prefix": filename_prefix,
+        "format": "video/h264-mp4",
+        "pix_fmt": "yuv420p",
+        "crf": 14,
+        "save_metadata": True,
+        "trim_to_audio": False,
+        "pingpong": False,
+        "save_output": True,
+    })
+    return g
+
+
+async def submit_and_wait(graph: dict[str, Any], timeout_sec: float = 1800.0) -> list[Path]:
+    """Queue a workflow graph on headless ComfyUI and poll /history until output files exist."""
+    client_id = str(uuid.uuid4())
+    async with httpx.AsyncClient(timeout=30.0) as client:
+        resp = await client.post(
+            f"{COMFY_URL}/prompt",
+            json={"prompt": graph, "client_id": client_id},
+        )
+        if resp.status_code != 200:
+            raise RuntimeError(f"ComfyUI rejected prompt ({resp.status_code}): {resp.text}")
+        prompt_id = resp.json()["prompt_id"]
+
+    deadline = time.monotonic() + timeout_sec
+    async with httpx.AsyncClient(timeout=15.0) as client:
+        while time.monotonic() < deadline:
+            hist_resp = await client.get(f"{COMFY_URL}/history/{prompt_id}")
+            if hist_resp.status_code == 200:
+                data = hist_resp.json()
+                if prompt_id in data:
+                    entry = data[prompt_id]
+                    status = entry.get("status", {})
+                    if status.get("status_str") == "error":
+                        raise RuntimeError(f"ComfyUI execution error: {json.dumps(status.get('messages', []))}")
+                    outputs: list[Path] = []
+                    for node_out in entry.get("outputs", {}).values():
+                        for key in ("gifs", "videos"):
+                            for item in node_out.get(key, []):
+                                sub = item.get("subfolder", "")
+                                fname = item.get("filename", "")
+                                if fname:
+                                    p = COMFY_OUTPUT_DIR / sub / fname if sub else COMFY_OUTPUT_DIR / fname
+                                    if p.exists():
+                                        outputs.append(p)
+                    if outputs:
+                        return outputs
+            await asyncio.sleep(2.0)
+    raise TimeoutError(f"ComfyUI prompt {prompt_id} timed out after {timeout_sec}s")

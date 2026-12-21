@@ -1,0 +1,1436 @@
+import React, { useEffect, useRef, useState } from 'react';
+import {
+  CheckCircle2,
+  Clapperboard,
+  CloudUpload,
+  Cpu,
+  Film,
+  Image as ImageIcon,
+  Layers,
+  Loader2,
+  Music,
+  Play,
+  Plus,
+  RotateCcw,
+  Scissors,
+  Sparkles,
+  Trash2,
+  Upload,
+  Wand2,
+  Zap,
+} from 'lucide-react';
+import { api } from './api';
+import { Project, Shot, ShotSections, SystemStatus, YoloShotDraft } from './types';
+
+function formatTime(sec: number): string {
+  const m = Math.floor(sec / 60);
+  const s = Math.floor(sec % 60);
+  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+}
+
+function shortBucketTarget(value: string): string {
+  return value.trim().replace(/^hf:\/\/buckets\//i, '');
+}
+
+export default function App() {
+  const [status, setStatus] = useState<SystemStatus | null>(null);
+  const [projects, setProjects] = useState<Project[]>([]);
+  const [project, setProject] = useState<Project | null>(null);
+  const [activeShotId, setActiveShotId] = useState<string | null>(null);
+  const [newProjName, setNewProjName] = useState('');
+  const [ideaInput, setIdeaInput] = useState('');
+  const [rewriting, setRewriting] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [assetRole, setAssetRole] = useState('');
+  const [loraUrl, setLoraUrl] = useState('');
+  const [downloadingLora, setDownloadingLora] = useState(false);
+  const [selectedLoraToAdd, setSelectedLoraToAdd] = useState('');
+  const [gpuHistory, setGpuHistory] = useState<number[]>([]);
+  const [hfRepoInput, setHfRepoInput] = useState('');
+  const [hfSyncEnabled, setHfSyncEnabled] = useState(false);
+  const [projectPromptInput, setProjectPromptInput] = useState('');
+  const [syncingHf, setSyncingHf] = useState(false);
+  const [studioMode, setStudioMode] = useState<'normal' | 'yolo'>('normal');
+  const [yoloShots, setYoloShots] = useState<YoloShotDraft[]>([
+    {
+      id: 'y-1',
+      title: 'YOLO Shot 1',
+      idea: '',
+      duration_sec: 12,
+      lora_name: '',
+      lora_strength: 1.0,
+      picture_asset_ids: [],
+      audio_asset_ids: [],
+    },
+  ]);
+  const [yoloMp, setYoloMp] = useState(0.6);
+  const [yoloAspect, setYoloAspect] = useState('16:9 (Widescreen)');
+  const [yoloSteps, setYoloSteps] = useState(8);
+  const [yoloOverlap, setYoloOverlap] = useState(39);
+  const [yoloAlbumSlice, setYoloAlbumSlice] = useState(true);
+  const [yoloAutoAssemble, setYoloAutoAssemble] = useState(true);
+  const [runningYolo, setRunningYolo] = useState(false);
+  const projectRef = useRef<Project | null>(null);
+  const dirtyShotIdsRef = useRef<Set<string>>(new Set());
+  const autoSaveTimerRef = useRef<number | null>(null);
+
+  const activeShot = project?.shots.find((s) => s.id === activeShotId) || project?.shots[0] || null;
+
+  useEffect(() => {
+    projectRef.current = project;
+  }, [project]);
+
+  const refreshAll = async (selectedProjId?: string) => {
+    try {
+      const [st, list] = await Promise.all([api.getStatus(), api.listProjects()]);
+      setStatus(st);
+      setProjects(list);
+      const targetId = selectedProjId || project?.id || list[0]?.id;
+      if (targetId) {
+        const p = await api.getProject(targetId);
+        setProject(p);
+        setHfRepoInput(shortBucketTarget(p.hf_sync_repo || ''));
+        setHfSyncEnabled(Boolean(p.hf_sync_enabled));
+        setProjectPromptInput(p.project_prompt || '');
+        if (!activeShotId && p.shots.length > 0) {
+          setActiveShotId(p.shots[0].id);
+        }
+      }
+      if (st.gpu) {
+        setGpuHistory((prev) => [...prev.slice(-23), st.gpu!.gpu_util]);
+      }
+    } catch (e: any) {
+      setErrorMsg(e.message);
+    }
+  };
+
+  useEffect(() => {
+    refreshAll();
+    const timer = setInterval(async () => {
+      try {
+        const st = await api.getStatus();
+        setStatus(st);
+        if (st.gpu) {
+          setGpuHistory((prev) => [...prev.slice(-23), st.gpu!.gpu_util]);
+        }
+        const currentProject = projectRef.current;
+        const projectHasPendingWork = currentProject?.shots.some(
+          (shot) => shot.status === 'rendering' || shot.takes.some((take) => take.status === 'queued' || take.status === 'running'),
+        );
+        if (currentProject?.id && (st.active_render.state === 'rendering' || st.queue_depth > 0 || projectHasPendingWork)) {
+          const serverProj = await api.getProject(currentProject.id);
+          setProject((prev) => {
+            if (!prev || prev.id !== serverProj.id || dirtyShotIdsRef.current.size === 0) {
+              return serverProj;
+            }
+            const localById = new Map(prev.shots.map((s) => [s.id, s]));
+            return {
+              ...serverProj,
+              shots: serverProj.shots.map((serverShot) => {
+                if (!dirtyShotIdsRef.current.has(serverShot.id)) return serverShot;
+                const localShot = localById.get(serverShot.id);
+                if (!localShot) return serverShot;
+                return {
+                  ...localShot,
+                  takes: serverShot.takes,
+                  status: serverShot.status,
+                  approved_take_id: serverShot.approved_take_id,
+                };
+              }),
+            };
+          });
+        }
+      } catch {
+        // ignore transient poll errors
+      }
+    }, 3000);
+    return () => clearInterval(timer);
+  }, [project?.id]);
+
+  const handleCreateProject = async () => {
+    if (!newProjName.trim()) return;
+    const p = await api.createProject(newProjName.trim());
+    setNewProjName('');
+    setProject(p);
+    setActiveShotId(null);
+    refreshAll(p.id);
+  };
+
+  const handleUploadAlbum = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    if (!project || !e.target.files?.[0]) return;
+    const p = await api.uploadAlbum(project.id, e.target.files[0]);
+    setProject(p);
+  };
+
+  const handleAutoSlice = async () => {
+    if (!project) return;
+    const p = await api.autoSliceAlbum(project.id, 12);
+    setProject(p);
+    if (p.shots.length > 0) setActiveShotId(p.shots[0].id);
+  };
+
+  const handleAddShot = async (mode: 'cut' | 'continue' = 'cut', parentShotId?: string, parentTakeId?: string) => {
+    if (!project) return;
+    const p = await api.createShot(project.id, {
+      mode,
+      duration_sec: 12,
+      parent_shot_id: parentShotId,
+      parent_take_id: parentTakeId,
+      overlap_frames: 39,
+    });
+    setProject(p);
+    const newest = p.shots[p.shots.length - 1];
+    if (newest) setActiveShotId(newest.id);
+  };
+
+  const updateActiveShot = (patch: Partial<Shot>) => {
+    if (!project || !activeShot) return;
+    const targetProjId = project.id;
+    const updatedShot = { ...activeShot, ...patch };
+    dirtyShotIdsRef.current.add(updatedShot.id);
+    setProject((prev) =>
+      prev
+        ? {
+            ...prev,
+            shots: prev.shots.map((s) => (s.id === updatedShot.id ? updatedShot : s)),
+          }
+        : prev
+    );
+    if (autoSaveTimerRef.current !== null) {
+      window.clearTimeout(autoSaveTimerRef.current);
+    }
+    autoSaveTimerRef.current = window.setTimeout(async () => {
+      try {
+        await api.updateShot(targetProjId, updatedShot);
+        dirtyShotIdsRef.current.delete(updatedShot.id);
+      } catch {
+        // leave marked dirty so poll won't clobber it
+      }
+    }, 500);
+  };
+
+  const updateSections = (patch: Partial<ShotSections>) => {
+    if (!activeShot) return;
+    updateActiveShot({ sections: { ...activeShot.sections, ...patch }, raw_prompt: '' });
+  };
+
+  const saveActiveShot = async (shotToSave?: Shot) => {
+    if (!project || !(shotToSave || activeShot)) return;
+    setSaving(true);
+    try {
+      const p = await api.updateShot(project.id, shotToSave || activeShot!);
+      setProject(p);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleRewritePrompt = async () => {
+    if (!project || !activeShot || !ideaInput.trim()) return;
+    setRewriting(true);
+    try {
+      const assetMap = new Map(project.assets.map((a) => [a.id, a]));
+      const picRoles = activeShot.picture_asset_ids.map((id) => assetMap.get(id)?.role || assetMap.get(id)?.name || 'Subject');
+      const audRoles = [
+        ...(activeShot.use_album_slice && project.album_filename ? [`Album slice (${formatTime(activeShot.start_sec)}–${formatTime(activeShot.start_sec + activeShot.duration_sec)})`] : []),
+        ...activeShot.audio_asset_ids.map((id) => assetMap.get(id)?.role || assetMap.get(id)?.name || 'Audio ref'),
+      ];
+      const res = await api.rewritePrompt({
+        project_id: project.id,
+        idea: ideaInput.trim(),
+        duration_sec: activeShot.duration_sec,
+        aspect_ratio: activeShot.aspect_ratio,
+        mode: activeShot.mode,
+        overlap_frames: activeShot.overlap_frames,
+        picture_roles: picRoles,
+        picture_asset_ids: activeShot.picture_asset_ids,
+        audio_roles: audRoles,
+      });
+      const updated = { ...activeShot, sections: res.sections, raw_prompt: res.compiled_prompt };
+      updateActiveShot({ sections: res.sections, raw_prompt: res.compiled_prompt });
+      await saveActiveShot(updated);
+    } finally {
+      setRewriting(false);
+    }
+  };
+
+  const handleRenderTakes = async () => {
+    if (!project || !activeShot) return;
+    await saveActiveShot();
+    const p = await api.renderShot(project.id, activeShot.id, project.takes_per_render);
+    setProject(p);
+  };
+
+  const handleRetryShot = async (shotId: string, numTakes: number) => {
+    if (!project) return;
+    try {
+      const p = await api.renderShot(project.id, shotId, Math.max(1, numTakes));
+      setProject(p);
+    } catch (e: any) {
+      setErrorMsg(e.message);
+    }
+  };
+
+  const handleTakesPerRenderChange = async (value: number) => {
+    if (!project) return;
+    const count = Math.max(1, Math.min(8, Math.round(value)));
+    setProject({ ...project, takes_per_render: count });
+    try {
+      const updated = await api.updateTakesPerRender(project.id, count);
+      setProject(updated);
+    } catch (error: any) {
+      setErrorMsg(error.message);
+    }
+  };
+
+  const handleApproveAndAdvance = async (takeId: string, nextMode: 'cut' | 'continue') => {
+    if (!project || !activeShot) return;
+    const p1 = await api.approveTake(project.id, activeShot.id, takeId);
+    const nextIdx = p1.shots.findIndex((s) => s.id === activeShot.id) + 1;
+    if (nextIdx < p1.shots.length) {
+      const nextShot = p1.shots[nextIdx];
+      const updatedNext: Shot = {
+        ...nextShot,
+        mode: nextMode,
+        parent_shot_id: nextMode === 'continue' ? activeShot.id : undefined,
+        parent_take_id: nextMode === 'continue' ? takeId : undefined,
+      };
+      const p2 = await api.updateShot(p1.id, updatedNext);
+      setProject(p2);
+      setActiveShotId(updatedNext.id);
+    } else {
+      const p2 = await api.createShot(p1.id, {
+        mode: nextMode,
+        duration_sec: 12,
+        parent_shot_id: nextMode === 'continue' ? activeShot.id : undefined,
+        parent_take_id: nextMode === 'continue' ? takeId : undefined,
+      });
+      setProject(p2);
+      setActiveShotId(p2.shots[p2.shots.length - 1].id);
+    }
+  };
+
+  const handleUploadAsset = async (kind: 'picture' | 'audio', e: React.ChangeEvent<HTMLInputElement>) => {
+    if (!project || !e.target.files?.length) return;
+    const files = Array.from(e.target.files);
+    let updatedProject = project;
+    try {
+      for (const file of files) {
+        updatedProject = await api.uploadAsset(
+          project.id,
+          kind,
+          assetRole || file.name,
+          file,
+        );
+        setProject(updatedProject);
+      }
+      setAssetRole('');
+    } catch (error: any) {
+      setErrorMsg(error.message);
+    } finally {
+      e.target.value = '';
+    }
+  };
+
+  const toggleAssetOnShot = async (kind: 'picture' | 'audio', assetId: string) => {
+    if (!project || !activeShot) return;
+    let updatedShot: Shot;
+    if (kind === 'picture') {
+      const exists = activeShot.picture_asset_ids.includes(assetId);
+      updatedShot = {
+        ...activeShot,
+        picture_asset_ids: exists
+          ? activeShot.picture_asset_ids.filter((id) => id !== assetId)
+          : [...activeShot.picture_asset_ids, assetId],
+      };
+    } else {
+      const exists = activeShot.audio_asset_ids.includes(assetId);
+      updatedShot = {
+        ...activeShot,
+        audio_asset_ids: exists
+          ? activeShot.audio_asset_ids.filter((id) => id !== assetId)
+          : [...activeShot.audio_asset_ids, assetId],
+      };
+    }
+    setProject({
+      ...project,
+      shots: project.shots.map((shot) => (shot.id === updatedShot.id ? updatedShot : shot)),
+    });
+    try {
+      const persisted = await api.updateShot(project.id, updatedShot);
+      setProject(persisted);
+    } catch (error: any) {
+      setProject(project);
+      setErrorMsg(error.message);
+    }
+  };
+
+  const assetMediaUrl = (filename: string) =>
+    `/media/projects/${project?.id}/assets/${encodeURIComponent(filename)}`;
+
+  const handleDownloadLora = async (attachToActiveShot = false) => {
+    if (!loraUrl.trim()) return;
+    setDownloadingLora(true);
+    try {
+      const res = await api.downloadLora(loraUrl.trim());
+      setLoraUrl('');
+      if (attachToActiveShot && activeShot && res.lora_name) {
+        const exists = activeShot.loras.some((l) => l.name === res.lora_name);
+        if (!exists) {
+          updateActiveShot({
+            loras: [...activeShot.loras, { name: res.lora_name, strength: 1.0, enabled: true }],
+          });
+        }
+      }
+      await refreshAll();
+    } catch (e: any) {
+      setErrorMsg(e.message);
+    } finally {
+      setDownloadingLora(false);
+    }
+  };
+
+  const handleAttachExistingLora = (loraName: string) => {
+    if (!activeShot || !loraName) return;
+    if (activeShot.loras.some((l) => l.name === loraName)) return;
+    updateActiveShot({
+      loras: [...activeShot.loras, { name: loraName, strength: 1.0, enabled: true }],
+    });
+    setSelectedLoraToAdd('');
+  };
+
+  const handleSaveHfSettings = async () => {
+    if (!project) return;
+    const p = await api.updateProjectSettings(project.id, hfRepoInput, hfSyncEnabled, projectPromptInput);
+    setProject(p);
+  };
+
+  const handleSyncHfNow = async () => {
+    if (!project) return;
+    setSyncingHf(true);
+    try {
+      await api.updateProjectSettings(project.id, hfRepoInput, hfSyncEnabled, projectPromptInput);
+      const p = await api.syncProjectHf(project.id);
+      setProject(p);
+    } catch (e: any) {
+      setErrorMsg(e.message);
+    } finally {
+      setSyncingHf(false);
+    }
+  };
+
+  const handleAssemble = async () => {
+    if (!project) return;
+    const p = await api.assembleFeature(project.id);
+    setProject(p);
+  };
+
+  const addYoloShots = (count = 1) => {
+    setYoloShots((prev) => {
+      const next = [...prev];
+      for (let i = 0; i < count; i++) {
+        const n = next.length + 1;
+        next.push({
+          id: `y-${Date.now()}-${i}-${Math.random().toString(36).slice(2, 6)}`,
+          title: `YOLO Shot ${n}`,
+          idea: '',
+          duration_sec: 12,
+          lora_name: next[next.length - 1]?.lora_name || '',
+          lora_strength: next[next.length - 1]?.lora_strength ?? 1.0,
+          picture_asset_ids: [...(next[next.length - 1]?.picture_asset_ids || [])],
+          audio_asset_ids: [],
+        });
+      }
+      return next;
+    });
+  };
+
+  const handleImportYoloShotList = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const text = await file.text();
+    const lines = text
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter((line) => line.length > 0);
+    if (lines.length === 0) {
+      e.target.value = '';
+      return;
+    }
+    setYoloShots((prev) => {
+      const replaceStarter = prev.length === 1 && !prev[0].idea.trim();
+      const base = replaceStarter ? [] : prev;
+      const imported: YoloShotDraft[] = lines.map((line, i) => ({
+        id: `y-${Date.now()}-${i}-${Math.random().toString(36).slice(2, 6)}`,
+        title: `YOLO Shot ${base.length + i + 1}`,
+        idea: line,
+        duration_sec: 12,
+        lora_name: '',
+        lora_strength: 1.0,
+        picture_asset_ids: [],
+        audio_asset_ids: [],
+      }));
+      return [...base, ...imported];
+    });
+    e.target.value = '';
+  };
+
+  const updateYoloShot = (id: string, patch: Partial<YoloShotDraft>) => {
+    setYoloShots((prev) => prev.map((s) => (s.id === id ? { ...s, ...patch } : s)));
+  };
+
+  const toggleYoloCharacter = (shotId: string, assetId: string) => {
+    setYoloShots((prev) =>
+      prev.map((s) => {
+        if (s.id !== shotId) return s;
+        const exists = s.picture_asset_ids.includes(assetId);
+        return {
+          ...s,
+          picture_asset_ids: exists
+            ? s.picture_asset_ids.filter((x) => x !== assetId)
+            : [...s.picture_asset_ids, assetId],
+        };
+      })
+    );
+  };
+
+  const handleRunYolo = async () => {
+    if (!project) return;
+    const valid = yoloShots.filter((s) => s.idea.trim().length > 0);
+    if (valid.length === 0) {
+      setErrorMsg('Enter a prompt for at least one YOLO shot before hitting Go.');
+      return;
+    }
+    setRunningYolo(true);
+    try {
+      const p = await api.runYolo(project.id, {
+        shots: valid.map((s) => ({
+          title: s.title,
+          idea: s.idea,
+          duration_sec: s.duration_sec,
+          lora_name: s.lora_name,
+          lora_strength: s.lora_strength,
+          picture_asset_ids: s.picture_asset_ids,
+          audio_asset_ids: s.audio_asset_ids,
+        })),
+        megapixels: yoloMp,
+        aspect_ratio: yoloAspect,
+        steps: yoloSteps,
+        overlap_frames: yoloOverlap,
+        use_album_slice: yoloAlbumSlice,
+        auto_assemble: yoloAutoAssemble,
+      });
+      setProject(p);
+    } catch (e: any) {
+      setErrorMsg(e.message);
+    } finally {
+      setRunningYolo(false);
+    }
+  };
+
+  const handleJumpToRunningJob = async () => {
+    const projectId = status?.active_render.project_id;
+    const shotId = status?.active_render.shot_id;
+    if (!projectId || !shotId) return;
+    try {
+      if (project?.id !== projectId) {
+        const runningProject = await api.getProject(projectId);
+        setProject(runningProject);
+        setHfRepoInput(shortBucketTarget(runningProject.hf_sync_repo || ''));
+        setHfSyncEnabled(Boolean(runningProject.hf_sync_enabled));
+        setProjectPromptInput(runningProject.project_prompt || '');
+      }
+      setActiveShotId(shotId);
+    } catch (e: any) {
+      setErrorMsg(e.message);
+    }
+  };
+
+  return (
+    <div className="min-h-screen flex flex-col bg-zinc-950 text-zinc-100">
+      {/* Top Bar */}
+      <header className="h-14 border-b border-zinc-800 px-4 flex items-center justify-between bg-zinc-900/70 backdrop-blur">
+        <div className="flex items-center gap-3">
+          <Clapperboard className="w-5 h-5 text-sky-400" />
+          <span className="font-semibold tracking-tight">Facade Studios</span>
+          <span className="text-xs px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
+            GB10 Unified Memory
+          </span>
+          <select
+            className="bg-zinc-900 border border-zinc-700 rounded px-2.5 py-1 text-sm"
+            value={project?.id || ''}
+            onChange={(e) => refreshAll(e.target.value)}
+          >
+            <option value="" disabled>Select film project…</option>
+            {projects.map((p) => (
+              <option key={p.id} value={p.id}>{p.name}</option>
+            ))}
+          </select>
+          <div className="flex items-center gap-1">
+            <input
+              className="bg-zinc-900 border border-zinc-700 rounded px-2 py-1 text-sm w-40"
+              placeholder="New film title…"
+              value={newProjName}
+              onChange={(e) => setNewProjName(e.target.value)}
+            />
+            <button
+              onClick={handleCreateProject}
+              className="px-2.5 py-1 rounded bg-sky-600 hover:bg-sky-500 text-xs font-medium flex items-center gap-1"
+            >
+              <Plus className="w-3.5 h-3.5" /> Create
+            </button>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-3 text-xs">
+          {status?.active_render.state === 'rendering' && (
+            <button
+              onClick={handleJumpToRunningJob}
+              className="flex items-center gap-1.5 px-2.5 py-1 rounded bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 border border-amber-500/30 cursor-pointer"
+              title="Jump to the shot currently rendering"
+            >
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              Rendering {status.active_render.take_id} (Queue: {status.queue_depth})
+            </button>
+          )}
+          <div className={`px-2.5 py-1 rounded border ${status?.comfy.online ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300' : 'bg-rose-500/10 border-rose-500/30 text-rose-300'}`}>
+            H3 Engine: {status?.comfy.online ? 'Online' : 'Offline'}
+          </div>
+          {project && (
+            <button
+              onClick={handleAssemble}
+              className="px-3 py-1.5 rounded bg-indigo-600 hover:bg-indigo-500 font-medium flex items-center gap-1.5"
+            >
+              <Film className="w-3.5 h-3.5" /> Assemble Feature
+            </button>
+          )}
+          <button
+            onClick={() => setStudioMode((m) => (m === 'normal' ? 'yolo' : 'normal'))}
+            className={`px-4 py-1.5 rounded-lg font-bold tracking-wide flex items-center gap-1.5 border transition ${
+              studioMode === 'yolo'
+                ? 'bg-amber-500 text-zinc-950 border-amber-300 shadow-lg shadow-amber-500/25 hover:bg-amber-400'
+                : 'bg-zinc-800 text-zinc-200 border-zinc-600 hover:bg-zinc-700'
+            }`}
+            title="Switch between Normal multi-take audition mode and overnight continuous YOLO mode"
+          >
+            <Zap className="w-4 h-4" />
+            {studioMode === 'yolo' ? 'YOLO MODE: ON' : 'Normal Mode → YOLO'}
+          </button>
+        </div>
+      </header>
+
+      {errorMsg && (
+        <div className="bg-rose-950/70 border-b border-rose-800 px-4 py-2 text-xs text-rose-200 flex justify-between">
+          <span>{errorMsg}</span>
+          <button onClick={() => setErrorMsg(null)} className="underline">Dismiss</button>
+        </div>
+      )}
+
+      {/* Main 3-Column Studio */}
+      {!project ? (
+        <div className="flex-1 flex items-center justify-center text-zinc-400 text-sm">
+          Create or select a film project in the top bar to begin.
+        </div>
+      ) : (
+        <div className="flex-1 grid grid-cols-12 overflow-hidden">
+          {/* Left Rail: Album & Shot Timeline */}
+          <aside className="col-span-3 border-r border-zinc-800 flex flex-col bg-zinc-900/30 overflow-hidden">
+            <div className="p-3 border-b border-zinc-800 space-y-2">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-semibold uppercase tracking-wider text-zinc-400 flex items-center gap-1.5">
+                  <Music className="w-3.5 h-3.5 text-sky-400" /> Album Soundtrack
+                </span>
+                {project.album_duration_sec > 0 && (
+                  <span className="text-xs text-zinc-400">{formatTime(project.album_duration_sec)}</span>
+                )}
+              </div>
+              <label className="block cursor-pointer text-xs text-center py-1.5 px-2 rounded border border-dashed border-zinc-700 hover:border-sky-500 text-zinc-300">
+                <Upload className="w-3.5 h-3.5 inline mr-1" />
+                {project.album_filename || 'Upload Album Audio (MP3 / WAV)'}
+                <input type="file" accept="audio/*" className="hidden" onChange={handleUploadAlbum} />
+              </label>
+              {project.album_url && (
+                <audio controls src={project.album_url} className="w-full h-8" />
+              )}
+              <div className="flex gap-1.5">
+                <button
+                  onClick={handleAutoSlice}
+                  disabled={!project.album_url}
+                  className="flex-1 py-1.5 rounded bg-zinc-800 hover:bg-zinc-700 disabled:opacity-40 text-xs flex items-center justify-center gap-1"
+                >
+                  <Scissors className="w-3.5 h-3.5" /> Auto-Slice 12s
+                </button>
+                <button
+                  onClick={() => handleAddShot('cut')}
+                  className="py-1.5 px-2.5 rounded bg-sky-600/20 hover:bg-sky-600/30 text-sky-300 border border-sky-500/30 text-xs flex items-center gap-1"
+                >
+                  <Plus className="w-3.5 h-3.5" /> Shot
+                </button>
+              </div>
+            </div>
+
+            <div className="flex-1 overflow-y-auto p-2 space-y-1.5">
+              {project.shots.map((s) => (
+                <button
+                  key={s.id}
+                  onClick={() => setActiveShotId(s.id)}
+                  className={`w-full text-left p-2.5 rounded border transition ${
+                    activeShot?.id === s.id
+                      ? 'bg-sky-950/50 border-sky-500/60'
+                      : 'bg-zinc-900/60 border-zinc-800 hover:border-zinc-700'
+                  }`}
+                >
+                  <div className="flex items-center justify-between text-xs font-medium">
+                    <span>#{s.index} {s.title}</span>
+                    <span className={`px-1.5 py-0.5 rounded text-[10px] uppercase ${
+                      s.mode === 'continue' ? 'bg-amber-500/20 text-amber-300' : 'bg-zinc-800 text-zinc-400'
+                    }`}>
+                      {s.mode}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between mt-1 text-[11px] text-zinc-400">
+                    <span>{formatTime(s.start_sec)} → {formatTime(s.start_sec + s.duration_sec)} ({s.duration_sec}s)</span>
+                    <span className="flex items-center gap-1.5">
+                      <span className={
+                        s.status === 'approved' ? 'text-emerald-400' :
+                        s.status === 'rendering' ? 'text-amber-400' :
+                        s.status === 'ready' ? 'text-sky-400' :
+                        s.status === 'failed' ? 'text-rose-400' : 'text-zinc-500'
+                      }>
+                        {s.status}
+                      </span>
+                      {s.status === 'failed' && (
+                        <span
+                          role="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleRetryShot(s.id, s.takes.length || 1);
+                          }}
+                          className="px-1.5 py-0.5 rounded bg-rose-500/20 hover:bg-rose-500/35 text-rose-200 border border-rose-500/40 text-[10px] inline-flex items-center gap-1 cursor-pointer"
+                          title="Retry this failed shot"
+                        >
+                          <RotateCcw className="w-2.5 h-2.5" /> Retry
+                        </span>
+                      )}
+                    </span>
+                  </div>
+                </button>
+              ))}
+            </div>
+
+            <div className="p-3 border-t border-zinc-800 space-y-1.5">
+              <div className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
+                Render Batch
+              </div>
+              <label className="flex items-center justify-between gap-3 text-xs text-zinc-300">
+                <span>Takes per render</span>
+                <select
+                  className="w-20 bg-zinc-950 border border-zinc-700 rounded px-2 py-1 text-right"
+                  value={project.takes_per_render}
+                  onChange={(e) => handleTakesPerRenderChange(Number(e.target.value))}
+                >
+                  {[1, 2, 3, 4, 5, 6, 7, 8].map((count) => (
+                    <option key={count} value={count}>{count}</option>
+                  ))}
+                </select>
+              </label>
+              <div className="text-[10px] text-zinc-500">Saved for this project.</div>
+            </div>
+          </aside>
+
+          {/* Center: Prompt Studio + Take Audition Grid (or YOLO Overnight Batch) */}
+          <main className="col-span-6 flex flex-col overflow-y-auto p-4 space-y-4">
+            {project.assembled_video_url && (
+              <div className="p-3 rounded-lg bg-emerald-950/30 border border-emerald-700/50 space-y-2">
+                <div className="text-xs font-semibold text-emerald-300">Assembled Feature Master</div>
+                <video controls src={project.assembled_video_url} className="w-full max-h-64 rounded bg-black" />
+              </div>
+            )}
+
+            {studioMode === 'yolo' ? (
+              <div className="space-y-4">
+                <div className="p-4 rounded-xl bg-amber-950/25 border border-amber-500/40 space-y-3">
+                  <div className="flex items-center justify-between gap-3">
+                    <div>
+                      <div className="text-sm font-bold text-amber-300 flex items-center gap-2">
+                        <Zap className="w-4 h-4" /> YOLO Continuous Overnight Mode
+                      </div>
+                      <p className="text-xs text-zinc-400 mt-0.5">
+                        Queue unlimited shots. Each prompt is auto-enhanced, rendered as 1 take, and seamlessly overlapped into the next shot automatically.
+                      </p>
+                    </div>
+                    <button
+                      onClick={handleRunYolo}
+                      disabled={runningYolo}
+                      className="px-5 py-2.5 rounded-lg bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-zinc-950 font-bold text-xs flex items-center gap-1.5 shadow-lg shadow-amber-500/20"
+                    >
+                      <Play className="w-4 h-4" /> {runningYolo ? 'Queueing…' : `GO (${yoloShots.filter((s) => s.idea.trim()).length} Shots)`}
+                    </button>
+                  </div>
+
+                  <div className="grid grid-cols-4 gap-2 text-xs pt-2 border-t border-amber-500/20">
+                    <label className="space-y-1">
+                      <span className="text-zinc-400">Quality (MP)</span>
+                      <select className="w-full bg-zinc-950 border border-zinc-800 rounded px-2 py-1" value={yoloMp} onChange={(e) => setYoloMp(Number(e.target.value))}>
+                        <option value={0.5}>0.5 MP (Fast)</option>
+                        <option value={0.6}>0.6 MP (Balanced)</option>
+                        <option value={1.0}>1.0 MP (HD)</option>
+                        <option value={1.5}>1.5 MP (High)</option>
+                      </select>
+                    </label>
+                    <label className="space-y-1">
+                      <span className="text-zinc-400">Aspect Ratio</span>
+                      <select className="w-full bg-zinc-950 border border-zinc-800 rounded px-2 py-1" value={yoloAspect} onChange={(e) => setYoloAspect(e.target.value)}>
+                        <option value="16:9 (Widescreen)">16:9</option>
+                        <option value="9:16 (Portrait Widescreen)">9:16</option>
+                        <option value="21:9 (Ultrawide)">21:9</option>
+                        <option value="1:1 (Square)">1:1</option>
+                      </select>
+                    </label>
+                    <label className="space-y-1">
+                      <span className="text-zinc-400">Overlap Frames</span>
+                      <select className="w-full bg-zinc-950 border border-zinc-800 rounded px-2 py-1" value={yoloOverlap} onChange={(e) => setYoloOverlap(Number(e.target.value))}>
+                        <option value={22}>22 frames</option>
+                        <option value={39}>39 frames</option>
+                        <option value={56}>56 frames</option>
+                      </select>
+                    </label>
+                    <label className="space-y-1">
+                      <span className="text-zinc-400">Steps</span>
+                      <input type="number" min={4} max={20} className="w-full bg-zinc-950 border border-zinc-800 rounded px-2 py-1" value={yoloSteps} onChange={(e) => setYoloSteps(Number(e.target.value))} />
+                    </label>
+                  </div>
+                  <div className="flex items-center gap-4 text-xs text-zinc-300">
+                    <label className="flex items-center gap-1.5">
+                      <input type="checkbox" checked={yoloAlbumSlice} onChange={(e) => setYoloAlbumSlice(e.target.checked)} />
+                      Lock Album Slice per Shot
+                    </label>
+                    <label className="flex items-center gap-1.5">
+                      <input type="checkbox" checked={yoloAutoAssemble} onChange={(e) => setYoloAutoAssemble(e.target.checked)} />
+                      Auto-Assemble Master Video When Done
+                    </label>
+                  </div>
+                </div>
+
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
+                    YOLO Shot Queue ({yoloShots.length})
+                  </span>
+                  <div className="flex gap-2">
+                    <label className="cursor-pointer px-3 py-1.5 rounded bg-amber-500/15 hover:bg-amber-500/25 text-amber-200 border border-amber-500/30 text-xs flex items-center gap-1">
+                      <Upload className="w-3.5 h-3.5" /> Import Shot List (.txt)
+                      <input type="file" accept=".txt,text/plain" className="hidden" onChange={handleImportYoloShotList} />
+                    </label>
+                    <button onClick={() => addYoloShots(1)} className="px-3 py-1.5 rounded bg-zinc-800 hover:bg-zinc-700 text-xs flex items-center gap-1">
+                      <Plus className="w-3.5 h-3.5" /> Add Shot
+                    </button>
+                    <button onClick={() => addYoloShots(5)} className="px-3 py-1.5 rounded bg-zinc-800 hover:bg-zinc-700 text-xs flex items-center gap-1">
+                      <Plus className="w-3.5 h-3.5" /> Add 5 Shots
+                    </button>
+                  </div>
+                </div>
+
+                <div className="space-y-3">
+                  {yoloShots.map((ys, idx) => (
+                    <div key={ys.id} className="p-3 rounded-lg bg-zinc-900 border border-zinc-800 space-y-2.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-bold text-amber-300">#{idx + 1}</span>
+                        <input
+                          className="flex-1 bg-zinc-950 border border-zinc-800 rounded px-2 py-1 text-xs font-medium"
+                          value={ys.title}
+                          onChange={(e) => updateYoloShot(ys.id, { title: e.target.value })}
+                        />
+                        <label className="flex items-center gap-1 text-xs text-zinc-400">
+                          <span>Sec</span>
+                          <input
+                            type="number" min={2} max={15} step={0.5}
+                            className="w-16 bg-zinc-950 border border-zinc-800 rounded px-1.5 py-1 text-xs text-zinc-100"
+                            value={ys.duration_sec}
+                            onChange={(e) => updateYoloShot(ys.id, { duration_sec: Number(e.target.value) })}
+                          />
+                        </label>
+                        {yoloShots.length > 1 && (
+                          <button
+                            onClick={() => setYoloShots((prev) => prev.filter((x) => x.id !== ys.id))}
+                            className="text-zinc-500 hover:text-rose-400 p-1"
+                            title="Remove shot"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+                      </div>
+
+                      <textarea
+                        rows={2}
+                        className="w-full bg-zinc-950 border border-zinc-800 rounded p-2 text-xs"
+                        placeholder={`Shot ${idx + 1} prompt idea (auto-enhanced before render; overlaps from ${idx === 0 ? 'fresh start' : `Shot #${idx}`})…`}
+                        value={ys.idea}
+                        onChange={(e) => updateYoloShot(ys.id, { idea: e.target.value })}
+                      />
+
+                      <div className="grid grid-cols-2 gap-2 text-xs">
+                        <div className="flex items-center gap-1.5">
+                          <select
+                            className="flex-1 bg-zinc-950 border border-zinc-800 rounded px-2 py-1 text-xs"
+                            value={ys.lora_name}
+                            onChange={(e) => updateYoloShot(ys.id, { lora_name: e.target.value })}
+                          >
+                            <option value="">No LoRA</option>
+                            {(status?.available_loras || []).map((l) => (
+                              <option key={l} value={l}>{l}</option>
+                            ))}
+                          </select>
+                          <input
+                            type="number" min={0} max={2} step={0.05}
+                            className="w-16 bg-zinc-950 border border-zinc-800 rounded px-1.5 py-1 text-xs text-right"
+                            value={ys.lora_strength}
+                            onChange={(e) => updateYoloShot(ys.id, { lora_strength: Number(e.target.value) })}
+                            title="LoRA strength"
+                          />
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-1 bg-zinc-950 border border-zinc-800 rounded px-2 py-1 min-h-[28px]">
+                          <span className="text-[10px] text-zinc-500 mr-1">Chars:</span>
+                          {project.assets.filter((a) => a.kind === 'picture').map((asset) => {
+                            const selected = ys.picture_asset_ids.includes(asset.id);
+                            return (
+                              <button
+                                key={asset.id}
+                                type="button"
+                                onClick={() => toggleYoloCharacter(ys.id, asset.id)}
+                                className={`px-1.5 py-0.5 rounded text-[10px] border ${
+                                  selected
+                                    ? 'bg-sky-500/25 border-sky-400 text-sky-200'
+                                    : 'bg-zinc-900 border-zinc-700 text-zinc-400 hover:border-zinc-500'
+                                }`}
+                              >
+                                {asset.role || asset.name}
+                              </button>
+                            );
+                          })}
+                          {project.assets.every((a) => a.kind !== 'picture') && (
+                            <span className="text-[10px] text-zinc-600">Upload characters in Reference Library →</span>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            ) : !activeShot ? (
+              <div className="text-sm text-zinc-400">Add a shot or auto-slice the album to begin.</div>
+            ) : (
+              <>
+                {/* Shot Controls */}
+                <div className="p-3 rounded-lg bg-zinc-900 border border-zinc-800 space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <input
+                      className="bg-zinc-950 border border-zinc-800 rounded px-2.5 py-1 text-sm font-medium flex-1"
+                      value={activeShot.title}
+                      onChange={(e) => updateActiveShot({ title: e.target.value })}
+                    />
+                    <button
+                      onClick={() => saveActiveShot()}
+                      className="px-3 py-1 rounded bg-zinc-800 hover:bg-zinc-700 text-xs"
+                    >
+                      {saving ? 'Saving…' : 'Save Shot'}
+                    </button>
+                    <label className="flex items-center gap-2 rounded border border-sky-500/50 bg-sky-950/40 px-2.5 py-1 text-xs font-semibold text-sky-100">
+                      <span>Takes</span>
+                      <select
+                        aria-label="Number of takes to render"
+                        className="rounded border border-sky-500/50 bg-zinc-950 px-2 py-0.5 text-sm font-bold text-white"
+                        value={project.takes_per_render}
+                        onChange={(e) => handleTakesPerRenderChange(Number(e.target.value))}
+                      >
+                        {[1, 2, 3, 4, 5, 6, 7, 8].map((count) => (
+                          <option key={count} value={count}>{count}</option>
+                        ))}
+                      </select>
+                    </label>
+                    <button
+                      onClick={handleRenderTakes}
+                      className="px-3.5 py-1.5 rounded bg-sky-600 hover:bg-sky-500 text-xs font-semibold flex items-center gap-1.5"
+                    >
+                      <Play className="w-3.5 h-3.5" /> Render {project.takes_per_render} {project.takes_per_render === 1 ? 'Take' : 'Takes'}
+                    </button>
+                  </div>
+
+                  <div className="grid grid-cols-4 gap-2 text-xs">
+                    <label className="space-y-1">
+                      <span className="text-zinc-400">Mode</span>
+                      <select
+                        className="w-full bg-zinc-950 border border-zinc-800 rounded px-2 py-1"
+                        value={activeShot.mode}
+                        onChange={(e) => updateActiveShot({ mode: e.target.value as 'cut' | 'continue' })}
+                      >
+                        <option value="cut">Hard Cut (Fresh)</option>
+                        <option value="continue">Seamless Continue</option>
+                      </select>
+                    </label>
+                    <label className="space-y-1">
+                      <span className="text-zinc-400">Duration (s, max 15)</span>
+                      <input
+                        type="number" min={2} max={15} step={0.5}
+                        className="w-full bg-zinc-950 border border-zinc-800 rounded px-2 py-1"
+                        value={activeShot.duration_sec}
+                        onChange={(e) => updateActiveShot({ duration_sec: Number(e.target.value) })}
+                      />
+                    </label>
+                    <label className="space-y-1">
+                      <span className="text-zinc-400">Quality (MP)</span>
+                      <select
+                        className="w-full bg-zinc-950 border border-zinc-800 rounded px-2 py-1"
+                        value={activeShot.megapixels}
+                        onChange={(e) => updateActiveShot({ megapixels: Number(e.target.value) })}
+                      >
+                        <option value={0.5}>0.5 MP (Fast Draft)</option>
+                        <option value={0.6}>0.6 MP (Balanced)</option>
+                        <option value={1.0}>1.0 MP (HD)</option>
+                        <option value={1.5}>1.5 MP (High)</option>
+                      </select>
+                    </label>
+                    <label className="space-y-1">
+                      <span className="text-zinc-400">Overlap Frames</span>
+                      <select
+                        className="w-full bg-zinc-950 border border-zinc-800 rounded px-2 py-1"
+                        value={activeShot.overlap_frames}
+                        onChange={(e) => updateActiveShot({ overlap_frames: Number(e.target.value) })}
+                      >
+                        <option value={22}>22 frames (~0.9s)</option>
+                        <option value={39}>39 frames (~1.6s)</option>
+                        <option value={56}>56 frames (~2.3s)</option>
+                      </select>
+                    </label>
+                  </div>
+
+                  {project.album_url && activeShot.use_album_slice && (
+                    <div className="rounded border border-zinc-800 bg-zinc-950/60 p-2 space-y-1.5">
+                      <div className="flex items-center justify-between text-[11px] text-zinc-400">
+                        <span className="flex items-center gap-1.5">
+                          <Music className="w-3.5 h-3.5 text-sky-400" /> Shot Audio
+                        </span>
+                        <span>
+                          {formatTime(activeShot.start_sec)} → {formatTime(activeShot.start_sec + activeShot.duration_sec)} · {activeShot.duration_sec.toFixed(2)}s
+                        </span>
+                      </div>
+                      <audio
+                        key={`${activeShot.id}-${activeShot.start_sec}-${activeShot.duration_sec}`}
+                        controls
+                        preload="metadata"
+                        src={api.shotAudioPreviewUrl(project.id, activeShot.id)}
+                        className="w-full h-9"
+                      />
+                    </div>
+                  )}
+
+                  {/* Per-Shot LoRA Stack */}
+                  <div className="pt-2 border-t border-zinc-800/80 space-y-2">
+                    <div className="flex items-center justify-between gap-2 text-xs">
+                      <span className="text-zinc-400 font-medium flex items-center gap-1">
+                        <Layers className="w-3.5 h-3.5 text-sky-400" /> Shot LoRAs
+                      </span>
+                      <div className="flex items-center gap-1.5 flex-1 max-w-md">
+                        <select
+                          className="flex-1 bg-zinc-950 border border-zinc-800 rounded px-2 py-1 text-xs"
+                          value={selectedLoraToAdd}
+                          onChange={(e) => handleAttachExistingLora(e.target.value)}
+                        >
+                          <option value="">+ Add installed LoRA to this shot…</option>
+                          {(status?.available_loras || []).map((l) => (
+                            <option key={l} value={l}>{l}</option>
+                          ))}
+                        </select>
+                      </div>
+                    </div>
+                    {activeShot.loras.length > 0 && (
+                      <div className="space-y-1.5">
+                        {activeShot.loras.map((lora, lIdx) => (
+                          <div key={lora.name} className="flex items-center gap-2 bg-zinc-950 border border-zinc-800 rounded px-2 py-1 text-xs">
+                            <input
+                              type="checkbox"
+                              checked={lora.enabled}
+                              onChange={(e) => {
+                                const next = [...activeShot.loras];
+                                next[lIdx] = { ...lora, enabled: e.target.checked };
+                                updateActiveShot({ loras: next });
+                              }}
+                            />
+                            <span className="truncate flex-1 font-mono text-[11px]">{lora.name}</span>
+                            <input
+                              type="number" min={0} max={2} step={0.05}
+                              className="w-16 bg-zinc-900 border border-zinc-700 rounded px-1.5 py-0.5 text-right"
+                              value={lora.strength}
+                              onChange={(e) => {
+                                const next = [...activeShot.loras];
+                                next[lIdx] = { ...lora, strength: Number(e.target.value) };
+                                updateActiveShot({ loras: next });
+                              }}
+                            />
+                            <button
+                              onClick={() => updateActiveShot({ loras: activeShot.loras.filter((_, i) => i !== lIdx) })}
+                              className="text-zinc-500 hover:text-rose-400"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                </div>
+
+                {/* Structured H3 Prompt Studio */}
+                <div className="p-3 rounded-lg bg-zinc-900 border border-zinc-800 space-y-3">
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-semibold uppercase tracking-wider text-zinc-400 flex items-center gap-1.5">
+                      <Sparkles className="w-3.5 h-3.5 text-sky-400" /> H3 Structured Prompt Studio
+                    </span>
+                    <label className="text-xs flex items-center gap-1.5 text-zinc-300">
+                      <input
+                        type="checkbox"
+                        checked={activeShot.use_album_slice}
+                        onChange={(e) => updateActiveShot({ use_album_slice: e.target.checked })}
+                      />
+                      Lock Album Slice ({formatTime(activeShot.start_sec)}–{formatTime(activeShot.start_sec + activeShot.duration_sec)})
+                    </label>
+                  </div>
+
+                  <div className="flex gap-2">
+                    <input
+                      className="flex-1 bg-zinc-950 border border-zinc-800 rounded px-3 py-1.5 text-sm"
+                      placeholder="Describe your shot idea in plain words (e.g. 'Protagonist walks into neon diner, camera orbits…')"
+                      value={ideaInput}
+                      onChange={(e) => setIdeaInput(e.target.value)}
+                    />
+                    <button
+                      onClick={handleRewritePrompt}
+                      disabled={rewriting}
+                      className="px-3 py-1.5 rounded bg-indigo-600 hover:bg-indigo-500 text-xs font-medium flex items-center gap-1.5"
+                    >
+                      <Wand2 className="w-3.5 h-3.5" /> {rewriting ? 'Upscaling prompt…' : 'Upscale with H3 Prompt AI'}
+                    </button>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-2 text-xs">
+                    <label className="space-y-1">
+                      <span className="text-zinc-400">subject_definitions</span>
+                      <textarea
+                        rows={3}
+                        className="w-full bg-zinc-950 border border-zinc-800 rounded p-2 font-mono text-[11px]"
+                        value={activeShot.sections.subject_definitions}
+                        onChange={(e) => updateSections({ subject_definitions: e.target.value })}
+                      />
+                    </label>
+                    <label className="space-y-1">
+                      <span className="text-zinc-400">retention_analysis</span>
+                      <textarea
+                        rows={3}
+                        className="w-full bg-zinc-950 border border-zinc-800 rounded p-2 font-mono text-[11px]"
+                        value={activeShot.sections.retention_analysis}
+                        onChange={(e) => updateSections({ retention_analysis: e.target.value })}
+                      />
+                    </label>
+                  </div>
+
+                  <label className="block space-y-1 text-xs">
+                    <span className="text-zinc-400">detailed_description (camera, action, dialogue &lt;d&gt;[English] ...&lt;/d&gt;)</span>
+                    <textarea
+                      rows={4}
+                      className="w-full bg-zinc-950 border border-zinc-800 rounded p-2 font-mono text-[11px]"
+                      value={activeShot.sections.detailed_description}
+                      onChange={(e) => updateSections({ detailed_description: e.target.value })}
+                    />
+                  </label>
+                </div>
+
+                {/* 4-Take Audition Grid */}
+                <div className="space-y-2">
+                  <div className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
+                    Candidate Takes ({activeShot.takes.length})
+                  </div>
+                  <div className="grid grid-cols-2 gap-3">
+                    {activeShot.takes.map((take, idx) => (
+                      <div
+                        key={take.id}
+                        className={`p-2.5 rounded-lg border bg-zinc-900 space-y-2 ${
+                          activeShot.approved_take_id === take.id ? 'border-emerald-500' : 'border-zinc-800'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between text-xs">
+                          <span className="font-medium">Take {idx + 1} (seed {take.seed})</span>
+                          <span className="flex items-center gap-1.5 text-zinc-400">
+                            <span className={take.status === 'failed' ? 'text-rose-400' : ''}>
+                              {take.status}{take.duration_ms ? ` · ${(take.duration_ms / 1000).toFixed(1)}s` : ''}
+                            </span>
+                            {take.status === 'failed' && (
+                              <button
+                                onClick={() => handleRetryShot(activeShot.id, activeShot.takes.length || 1)}
+                                className="px-1.5 py-0.5 rounded bg-rose-500/20 hover:bg-rose-500/35 text-rose-200 border border-rose-500/40 text-[10px] inline-flex items-center gap-1"
+                              >
+                                <RotateCcw className="w-2.5 h-2.5" /> Retry
+                              </button>
+                            )}
+                          </span>
+                        </div>
+                        {take.video_url ? (
+                          <video controls src={take.video_url} className="w-full rounded bg-black max-h-52" />
+                        ) : (
+                          <div className="h-36 rounded bg-zinc-950 flex items-center justify-center text-xs text-zinc-500">
+                            {take.error ? `Error: ${take.error}` : take.status}
+                          </div>
+                        )}
+                        {take.status === 'completed' && (
+                          <div className="flex gap-1.5">
+                            <button
+                              onClick={() => handleApproveAndAdvance(take.id, 'continue')}
+                              className="flex-1 py-1 rounded bg-amber-600/20 hover:bg-amber-600/30 border border-amber-500/40 text-amber-200 text-xs flex items-center justify-center gap-1"
+                            >
+                              <CheckCircle2 className="w-3.5 h-3.5" /> Approve & Continue
+                            </button>
+                            <button
+                              onClick={() => handleApproveAndAdvance(take.id, 'cut')}
+                              className="flex-1 py-1 rounded bg-emerald-600/20 hover:bg-emerald-600/30 border border-emerald-500/40 text-emerald-200 text-xs flex items-center justify-center gap-1"
+                            >
+                              <CheckCircle2 className="w-3.5 h-3.5" /> Approve & Cut
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              </>
+            )}
+          </main>
+
+          {/* Right Rail: Reference Library & LoRAs */}
+          <aside className="col-span-3 border-l border-zinc-800 bg-zinc-900/30 p-3 space-y-4 overflow-y-auto">
+            <div className="space-y-2">
+              <div className="text-xs font-semibold uppercase tracking-wider text-zinc-400 flex items-center gap-1.5">
+                <ImageIcon className="w-3.5 h-3.5 text-sky-400" /> Reference Library
+              </div>
+              <p className="text-[11px] leading-4 text-zinc-500">
+                Upload once. Click only the references used by this shot.
+              </p>
+              <input
+                className="w-full bg-zinc-950 border border-zinc-800 rounded px-2 py-1 text-xs"
+                placeholder="Optional role label (e.g. Protagonist)"
+                value={assetRole}
+                onChange={(e) => setAssetRole(e.target.value)}
+              />
+              <div className="grid grid-cols-2 gap-1.5">
+                <label className="cursor-pointer text-xs text-center py-1.5 rounded bg-zinc-800 hover:bg-zinc-700">
+                  + Picture Refs
+                  <input type="file" accept="image/*" multiple className="hidden" onChange={(e) => handleUploadAsset('picture', e)} />
+                </label>
+                <label className="cursor-pointer text-xs text-center py-1.5 rounded bg-zinc-800 hover:bg-zinc-700">
+                  + Audio Ref
+                  <input type="file" accept="audio/*" className="hidden" onChange={(e) => handleUploadAsset('audio', e)} />
+                </label>
+              </div>
+              <div className="flex items-center justify-between text-[11px] text-zinc-500">
+                <span>Images</span>
+                <span>{activeShot?.picture_asset_ids.length || 0} selected for this shot</span>
+              </div>
+              <div className="grid grid-cols-2 gap-2 max-h-80 overflow-y-auto pr-1">
+                {project.assets.filter((asset) => asset.kind === 'picture').map((asset) => {
+                  const selectedIndex = activeShot?.picture_asset_ids.indexOf(asset.id) ?? -1;
+                  const attached = selectedIndex >= 0;
+                  return (
+                    <button
+                      key={asset.id}
+                      onClick={() => toggleAssetOnShot('picture', asset.id)}
+                      className={`group overflow-hidden rounded-lg border text-left ${
+                        attached
+                          ? 'bg-sky-950/60 border-sky-400 ring-1 ring-sky-400/40'
+                          : 'bg-zinc-900 border-zinc-800 hover:border-zinc-600'
+                      }`}
+                    >
+                      <div className="relative aspect-square bg-zinc-950">
+                        <img
+                          src={assetMediaUrl(asset.filename)}
+                          alt={asset.role || asset.name}
+                          loading="lazy"
+                          className="h-full w-full object-cover"
+                        />
+                        <span className={`absolute right-1.5 top-1.5 rounded px-1.5 py-0.5 text-[10px] font-bold ${
+                          attached ? 'bg-sky-500 text-white' : 'bg-black/70 text-zinc-300'
+                        }`}>
+                          {attached ? `Picture ${selectedIndex + 1}` : 'Not in shot'}
+                        </span>
+                      </div>
+                      <div className="truncate px-2 py-1.5 text-[11px] font-medium">
+                        {asset.role || asset.name}
+                      </div>
+                    </button>
+                  );
+                })}
+                {project.assets.every((asset) => asset.kind !== 'picture') && (
+                  <div className="col-span-2 rounded border border-dashed border-zinc-700 p-3 text-center text-[11px] text-zinc-500">
+                    Add character sheets, locations, props, or other reusable image references.
+                  </div>
+                )}
+              </div>
+              {project.assets.some((asset) => asset.kind !== 'picture') && (
+                <div className="space-y-1.5 border-t border-zinc-800 pt-2">
+                  <div className="text-[11px] text-zinc-500">Audio and other references</div>
+                  {project.assets.filter((asset) => asset.kind !== 'picture').map((asset) => {
+                    const attached = asset.kind === 'audio' && activeShot?.audio_asset_ids.includes(asset.id);
+                    return (
+                      <button
+                        key={asset.id}
+                        onClick={() => asset.kind === 'audio' && toggleAssetOnShot('audio', asset.id)}
+                        className={`w-full text-left p-2 rounded border text-xs flex items-center justify-between ${
+                          attached ? 'bg-sky-950/60 border-sky-500/60' : 'bg-zinc-900 border-zinc-800'
+                        }`}
+                      >
+                        <span className="truncate">{asset.role || asset.name}</span>
+                        <span className="text-[10px] uppercase text-zinc-400">
+                          {attached ? 'Attached' : asset.kind}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
+            <div className="space-y-2 border-t border-zinc-800 pt-3">
+              <div className="text-xs font-semibold uppercase tracking-wider text-zinc-400 flex items-center gap-1.5">
+                <Layers className="w-3.5 h-3.5 text-sky-400" /> H3 LoRAs (.safetensors URL)
+              </div>
+              <div className="flex gap-1">
+                <input
+                  className="flex-1 bg-zinc-950 border border-zinc-800 rounded px-2 py-1 text-xs"
+                  placeholder="https://.../style.safetensors"
+                  value={loraUrl}
+                  onChange={(e) => setLoraUrl(e.target.value)}
+                />
+                <button
+                  onClick={() => handleDownloadLora(true)}
+                  disabled={downloadingLora}
+                  className="px-2.5 py-1 rounded bg-sky-600 hover:bg-sky-500 text-xs font-medium"
+                >
+                  {downloadingLora ? '…' : 'Save'}
+                </button>
+              </div>
+              <div className="text-[11px] text-zinc-400 space-y-1 max-h-32 overflow-y-auto">
+                {(status?.available_loras || []).map((l) => (
+                  <button
+                    key={l}
+                    onClick={() => handleAttachExistingLora(l)}
+                    className="w-full text-left truncate px-2 py-1 rounded bg-zinc-900 hover:bg-zinc-800 border border-zinc-800"
+                    title="Click to attach to active shot"
+                  >
+                    + {l}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="space-y-2 border-t border-zinc-800 pt-3 pb-24">
+              <div className="text-xs font-semibold uppercase tracking-wider text-zinc-400 flex items-center gap-1.5">
+                <Sparkles className="w-3.5 h-3.5 text-violet-400" /> Project-Wide Prompt
+              </div>
+              <textarea
+                rows={5}
+                className="w-full resize-y bg-zinc-950 border border-zinc-800 focus:border-violet-500 rounded p-2 text-xs leading-5"
+                placeholder="Optional shared vibe, visual language, era, cinematography, wardrobe, or style direction for every shot..."
+                value={projectPromptInput}
+                onChange={(e) => setProjectPromptInput(e.target.value)}
+              />
+              <p className="text-[11px] leading-4 text-zinc-500">
+                Injected before each handwritten shot prompt, then the combined prompt is sent through the H3 prompt upscaler.
+              </p>
+              <div className="border-t border-zinc-800 pt-3 text-xs font-semibold uppercase tracking-wider text-zinc-400 flex items-center gap-1.5">
+                <CloudUpload className="w-3.5 h-3.5 text-emerald-400" /> HF Full-Studio Backup
+              </div>
+              <p className="text-[11px] leading-4 text-zinc-500">
+                Syncs every project and all of its assets, rendered clips, last frames, overlap files, and assembled outputs.
+              </p>
+              <div className="flex overflow-hidden rounded border border-zinc-800 bg-zinc-950 focus-within:border-emerald-500">
+                <span className="flex items-center border-r border-zinc-800 bg-zinc-900 px-2 text-[11px] text-zinc-500">
+                  hf://buckets/
+                </span>
+                <input
+                  className="min-w-0 flex-1 bg-transparent px-2 py-1 text-xs outline-none"
+                  placeholder="username/bucket"
+                  value={hfRepoInput}
+                  onChange={(e) => setHfRepoInput(shortBucketTarget(e.target.value))}
+                />
+              </div>
+              <label className="flex items-center gap-2 text-xs text-zinc-300">
+                <input
+                  type="checkbox"
+                  checked={hfSyncEnabled}
+                  onChange={(e) => setHfSyncEnabled(e.target.checked)}
+                />
+                Auto-sync after each normal batch and each completed YOLO shot
+              </label>
+              <div className="flex gap-1.5">
+                <button
+                  onClick={handleSaveHfSettings}
+                  className="flex-1 py-1 rounded bg-zinc-800 hover:bg-zinc-700 text-xs"
+                >
+                  Save Project Settings
+                </button>
+                <button
+                  onClick={handleSyncHfNow}
+                  disabled={syncingHf || !hfRepoInput.trim()}
+                  className="flex-1 py-1 rounded bg-emerald-600/25 hover:bg-emerald-600/40 border border-emerald-500/40 text-emerald-200 text-xs"
+                >
+                  {syncingHf ? 'Syncing…' : 'Sync All Now'}
+                </button>
+              </div>
+              {project.last_hf_sync_status && (
+                <div className="text-[11px] text-zinc-400 truncate" title={project.last_hf_sync_status}>
+                  {project.last_hf_sync_status}
+                </div>
+              )}
+            </div>
+          </aside>
+        </div>
+      )}
+
+      {/* Corner GPU Monitor */}
+      {status?.gpu && (
+        <div className="fixed bottom-3 right-3 w-64 rounded-lg bg-zinc-900/95 border border-zinc-700/80 shadow-xl backdrop-blur p-2.5 text-[11px] space-y-1.5 z-50">
+          <div className="flex items-center justify-between">
+            <span className="font-semibold text-zinc-200 flex items-center gap-1.5">
+              <Cpu className="w-3.5 h-3.5 text-emerald-400" /> {status.gpu.name}
+            </span>
+            <span className="font-mono text-emerald-300">{status.gpu.gpu_util}%</span>
+          </div>
+          <svg viewBox="0 0 120 24" className="w-full h-6 bg-zinc-950 rounded border border-zinc-800/80">
+            <polyline
+              fill="none"
+              stroke="#34d399"
+              strokeWidth="1.5"
+              points={(gpuHistory.length ? gpuHistory : [status.gpu.gpu_util])
+                .map((v, i, arr) => `${(i / Math.max(1, arr.length - 1)) * 120},${22 - (v / 100) * 20}`)
+                .join(' ')}
+            />
+          </svg>
+          <div className="space-y-1">
+            <div className="flex justify-between text-zinc-400">
+              <span>Unified Mem</span>
+              <span className="font-mono text-zinc-200">{status.gpu.mem_used_gb} / {status.gpu.mem_total_gb} GB</span>
+            </div>
+            <div className="w-full h-1.5 rounded bg-zinc-800 overflow-hidden">
+              <div
+                className="h-full bg-sky-400 transition-all"
+                style={{ width: `${Math.min(100, (status.gpu.mem_used_gb / Math.max(1, status.gpu.mem_total_gb)) * 100)}%` }}
+              />
+            </div>
+            <div className="flex justify-between text-zinc-500">
+              <span>{status.gpu.temp_c}°C</span>
+              <span>{status.gpu.power_w}W</span>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

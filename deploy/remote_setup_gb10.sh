@@ -1,0 +1,186 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+# GB10 (aarch64 + sm_121) setup for Facade Studios + headless ComfyUI
+STUDIO_DIR="${H3_STUDIO_DIR:-/workspace/h3-studio}"
+COMFY_DIR="${H3_COMFY_DIR:-/workspace/ComfyUI}"
+DATA_ROOT="${H3_DATA_ROOT:-/workspace/h3_studio_data}"
+REWRITER_DIR="${H3_REWRITER_DIR:-/workspace/h3-rewriter}"
+VENV="/venv/main"
+PY="$VENV/bin/python"
+PIP="$VENV/bin/pip"
+
+if [[ -f /opt/supervisor-scripts/utils/environment.sh ]]; then
+  # Vast injects HF credentials here without placing them in this repository.
+  # shellcheck disable=SC1091
+  source /opt/supervisor-scripts/utils/environment.sh
+fi
+
+echo "[facade] Using Python: $($PY --version)"
+mkdir -p "$DATA_ROOT" /workspace/logs
+
+# 1. Backend Python dependencies (preserve existing PyTorch cu130!)
+"$PIP" install --no-cache-dir -r "$STUDIO_DIR/backend/requirements.txt"
+"$PIP" install --no-cache-dir comfy-kitchen || true
+
+# 2. Headless ComfyUI + H3 custom nodes
+if [[ ! -d "$COMFY_DIR/.git" ]]; then
+  echo "[facade] Cloning ComfyUI..."
+  git clone --depth 1 https://github.com/comfyanonymous/ComfyUI.git "$COMFY_DIR"
+fi
+"$PIP" install --no-cache-dir -r "$COMFY_DIR/requirements.txt"
+
+CUSTOM_NODES="$COMFY_DIR/custom_nodes"
+mkdir -p "$CUSTOM_NODES"
+
+clone_node() {
+  local url="$1"
+  local name="$2"
+  if [[ ! -d "$CUSTOM_NODES/$name/.git" ]]; then
+    echo "[facade] Installing custom node: $name"
+    git clone --depth 1 "$url" "$CUSTOM_NODES/$name" || true
+    if [[ -f "$CUSTOM_NODES/$name/requirements.txt" ]]; then
+      "$PIP" install --no-cache-dir -r "$CUSTOM_NODES/$name/requirements.txt" || true
+    fi
+  fi
+}
+
+clone_node "https://github.com/Kosinkadink/ComfyUI-VideoHelperSuite.git" "ComfyUI-VideoHelperSuite"
+clone_node "https://github.com/kijai/ComfyUI-KJNodes.git" "ComfyUI-KJNodes"
+clone_node "https://github.com/igorls/comfyui-h3-editor.git" "comfyui-h3-editor"
+clone_node "https://github.com/Luisacaotica/ComfyUI-MiniMaxH3Mod.git" "ComfyUI-MiniMaxH3Mod"
+clone_node "https://github.com/T8mars/comfyui-minimax-h3-audio-T8.git" "comfyui-minimax-h3-audio-T8"
+clone_node "https://github.com/Adudeguyman/ComfyUI-Fantastic-MiniMaxH3-PromptBuilder.git" "ComfyUI-Fantastic-MiniMaxH3-PromptBuilder"
+clone_node "https://github.com/rgthree/rgthree-comfy.git" "rgthree-comfy"
+
+# 3. Download exact GB10-optimized H3 models (skip if already present to save bandwidth)
+echo "[facade] Verifying / downloading exact H3 models..."
+"$PY" - "$COMFY_DIR" <<'PY'
+import sys
+from pathlib import Path
+from huggingface_hub import hf_hub_download
+
+comfy = Path(sys.argv[1])
+models = [
+    ("OliviaRossi/Minimax-H3-Sulphur3-10Erosmax-SingularityV2-TriPrism-TurboFusion",
+     "Sulphur3_10ErosMax_SingularityV2_TriPRISM_TurboFusion_realism_int8_convrot.safetensors",
+     comfy / "models" / "diffusion_models"),
+    ("Comfy-Org/MiniMax-H3",
+     "text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
+     comfy / "models" / "text_encoders"),
+    ("Kijai/MiniMax-H3-experimental",
+     "minimax_h3_video_vae_int8_convrot.safetensors",
+     comfy / "models" / "vae"),
+    ("Comfy-Org/MiniMax-H3",
+     "vae/minimax_h3_audio_vae_fp32.safetensors",
+     comfy / "models" / "vae"),
+    ("LBH-123-AI/Minimax_h3_latent_Upscaler",
+     "minimax_h3_latent_upscaler_2d_conv_v1/minimax_h3_latent_upscaler_2d_conv_v1_fp16.safetensors",
+     comfy / "models" / "latent_upscale_models"),
+]
+
+for repo, filename, target_dir in models:
+    target_dir.mkdir(parents=True, exist_ok=True)
+    local_name = Path(filename).name
+    dest = target_dir / local_name
+    if dest.is_file() and dest.stat().st_size > 1024 * 1024:
+        print(f"  [cached] {dest}")
+        continue
+    print(f"  [download] {repo} -> {filename}")
+    downloaded = Path(hf_hub_download(repo_id=repo, filename=filename))
+    if not dest.exists():
+        dest.symlink_to(downloaded)
+PY
+
+# 4. Install the local multimodal prompt upscaler used by the live Studio.
+#    The language model is intentionally kept outside git and downloaded on-box.
+LLAMA_RELEASE="b13572"
+LLAMA_ARCHIVE="llama-${LLAMA_RELEASE}-bin-ubuntu-cuda-13.5-arm64.tar.gz"
+LLAMA_PARENT="$REWRITER_DIR/runtime/$LLAMA_RELEASE"
+LLAMA_DIR="$LLAMA_PARENT/llama-$LLAMA_RELEASE"
+MODEL_DIR="$REWRITER_DIR/models"
+mkdir -p "$LLAMA_PARENT" "$MODEL_DIR"
+
+if [[ ! -x "$LLAMA_DIR/llama-server" ]]; then
+  echo "[facade] Downloading llama.cpp ARM64 CUDA runtime..."
+  curl -fL --retry 5 --retry-delay 3 \
+    "https://github.com/ggml-org/llama.cpp/releases/download/$LLAMA_RELEASE/$LLAMA_ARCHIVE" \
+    -o "$REWRITER_DIR/runtime/$LLAMA_ARCHIVE"
+  tar -xzf "$REWRITER_DIR/runtime/$LLAMA_ARCHIVE" -C "$LLAMA_PARENT"
+fi
+
+echo "[facade] Verifying / downloading the H3 prompt rewriter..."
+"$PY" - "$MODEL_DIR" <<'PY'
+import sys
+from pathlib import Path
+from huggingface_hub import hf_hub_download
+
+target = Path(sys.argv[1])
+repo = "pytraveler/MiniMax-H3-Prompt-Rewriter-Qwen3.8-27B-Ref2VA-GGUF"
+files = [
+    "MiniMax-H3-Prompt-Rewriter-Qwen3.8-27B-Ref2VA-Q5_K_M.gguf",
+    "mmproj-MiniMax-H3-Prompt-Rewriter-Qwen3.8-27B-Ref2VA-F16.gguf",
+]
+for filename in files:
+    dest = target / filename
+    if dest.is_file() and dest.stat().st_size > 1024 * 1024:
+        print(f"  [cached] {dest}")
+        continue
+    print(f"  [download] {repo} -> {filename}")
+    hf_hub_download(repo_id=repo, filename=filename, local_dir=target)
+PY
+
+# 5. Build React TypeScript frontend via nvm
+if [[ -s "/opt/nvm/nvm.sh" ]]; then
+  # shellcheck disable=SC1091
+  source /opt/nvm/nvm.sh
+  if ! command -v node >/dev/null 2>&1; then
+    nvm install 20
+  fi
+fi
+echo "[facade] Building React frontend..."
+cd "$STUDIO_DIR/frontend"
+npm install --no-audit --no-fund
+npm run build
+
+# 6. Register supervisor services (GB10 unified memory: --highvram, no unload)
+cat > /etc/supervisor/conf.d/h3-studio.conf <<EOF
+[program:comfyui-h3]
+directory=$COMFY_DIR
+command=$PY main.py --listen 127.0.0.1 --port 8188 --highvram --disable-auto-launch
+autostart=true
+autorestart=true
+stdout_logfile=/workspace/logs/comfyui-h3.log
+stderr_logfile=/workspace/logs/comfyui-h3.err.log
+environment=PYTHONUNBUFFERED="1"
+
+[program:h3-studio]
+directory=$STUDIO_DIR/backend
+command=$PY -m uvicorn app:app --host 0.0.0.0 --port 7860
+autostart=true
+autorestart=true
+stdout_logfile=/workspace/logs/h3-studio.log
+stderr_logfile=/workspace/logs/h3-studio.err.log
+environment=PYTHONUNBUFFERED="1",H3_COMFY_DIR="$COMFY_DIR",H3_DATA_ROOT="$DATA_ROOT",H3_COMFY_URL="http://127.0.0.1:8188",H3_LLM_BASE_URL="http://127.0.0.1:8001/v1",H3_LLM_MODEL="h3-ref2va-rewriter"
+EOF
+
+cat > /etc/supervisor/conf.d/h3-prompt-rewriter.conf <<EOF
+[program:h3-prompt-rewriter]
+directory=$LLAMA_DIR
+command=$LLAMA_DIR/llama-server --model $MODEL_DIR/MiniMax-H3-Prompt-Rewriter-Qwen3.8-27B-Ref2VA-Q5_K_M.gguf --mmproj $MODEL_DIR/mmproj-MiniMax-H3-Prompt-Rewriter-Qwen3.8-27B-Ref2VA-F16.gguf --host 127.0.0.1 --port 8001 --alias h3-ref2va-rewriter --ctx-size 32768 --parallel 1 --gpu-layers all --load-mode none --flash-attn on --batch-size 1024 --ubatch-size 256 --cache-type-k q8_0 --cache-type-v q8_0 --jinja
+autostart=true
+autorestart=unexpected
+startsecs=5
+startretries=3
+stopsignal=TERM
+stopwaitsecs=30
+stdout_logfile=/workspace/logs/h3-prompt-rewriter.log
+stderr_logfile=/workspace/logs/h3-prompt-rewriter.err.log
+environment=LD_LIBRARY_PATH="$LLAMA_DIR"
+EOF
+
+supervisorctl reread
+supervisorctl update
+supervisorctl restart h3-prompt-rewriter comfyui-h3 h3-studio || supervisorctl start h3-prompt-rewriter comfyui-h3 h3-studio
+
+echo "[facade] Facade Studios is live on port 7860."

@@ -1,0 +1,94 @@
+# Facade Studios
+
+Facade Studios is a local-first production interface for MiniMax H3 video generation. ComfyUI does the rendering; Facade handles projects, references, prompts, takes, continuation, overnight queues, and backups without making you live inside a node graph.
+
+The repository is a public snapshot of the working GB10 studio. Model weights, rendered clips, project data, credentials, and Hugging Face bucket contents are deliberately not included.
+
+## What is in the Studio
+
+- Normal mode with configurable takes, per-shot review, approval, cancellation, and continuation.
+- YOLO mode for loading a long prompt list and letting a one-take-per-shot chain run unattended.
+- Retry that resumes the failed YOLO shot and then continues through the remaining chain.
+- A project-wide direction field injected before each shot prompt and before prompt expansion.
+- A local multimodal H3 prompt rewriter powered by the Qwen3.8 27B Ref2VA GGUF.
+- Per-shot LoRA selection and a reusable browser-side reference-image library.
+- Audio chunk playback at the shot level, reference-audio preservation instructions, and overlapping continuation.
+- Incremental Hugging Face bucket backup after generation batches, plus full-Studio **Sync Now** backup.
+- Persistent projects and a clickable running-job indicator.
+
+## Fast cloud install
+
+The included installer targets the same environment used by the working Studio: an NVIDIA GB10 / DGX Spark-class `aarch64` cloud instance based on Vast's PyTorch image, with `/venv/main`, `/workspace`, Supervisor, Git, curl, Node/npm through `/opt/nvm`, and SSH access.
+
+Before launching it:
+
+1. Create the cloud instance and make sure its Hugging Face token can read the H3 model repositories.
+2. On a Windows machine, clone or download this repository.
+3. Double-click `install.bat`.
+4. Paste the complete SSH command supplied by the cloud provider and press Enter.
+
+For example, the pasted line can look like this:
+
+```text
+ssh -p 12345 root@203.0.113.10 -L 8080:localhost:8080
+```
+
+Facade extracts the SSH host and port from that line. Any provider-added `-L 8080...` is ignored. After installation, the script creates the correct private tunnel and opens:
+
+```text
+http://127.0.0.1:7860
+```
+
+Keep the installer window open while using the Studio. Press `Ctrl+C` in that window to close the tunnel.
+
+You can launch it from PowerShell instead:
+
+```powershell
+.\install.ps1
+```
+
+Or pass the SSH command directly:
+
+```powershell
+.\install.ps1 'ssh -p 12345 root@203.0.113.10 -L 8080:localhost:8080'
+```
+
+## What the installer does
+
+The installer packages only the application source and sends it over SSH. On the cloud instance it then:
+
+1. Installs the Python backend dependencies without replacing the image's existing CUDA-enabled PyTorch.
+2. Installs or reuses ComfyUI and the H3 custom nodes.
+3. Downloads the GB10-oriented H3 diffusion model, text encoder, video/audio VAEs, and spatial latent upscaler.
+4. Downloads the ARM64 CUDA llama.cpp runtime and the Q5 H3 Ref2VA prompt-rewriter model.
+5. Builds the React frontend.
+6. Registers the prompt rewriter, ComfyUI, and Facade backend as Supervisor services.
+7. Runs the Studio on remote port 7860 and opens a private local SSH tunnel to it.
+
+Large assets are cached under `/workspace`, so rerunning the installer reuses completed downloads. Application projects and renders live under `/workspace/h3_studio_data` unless `H3_DATA_ROOT` is changed.
+
+## Manual service checks
+
+On the cloud instance:
+
+```bash
+supervisorctl status h3-prompt-rewriter comfyui-h3 h3-studio
+curl -fsS http://127.0.0.1:7860/api/health
+```
+
+Logs are written under `/workspace/logs/`.
+
+## Hugging Face backups
+
+In Facade's settings, enter the bucket as:
+
+```text
+username/bucket
+```
+
+The Studio supplies the `hf://buckets/` prefix. **Sync Now** backs up the complete Studio data tree, including project JSON, assets, and rendered video clips. Completed generation batches also trigger an incremental backup when bucket sync is configured.
+
+## Upstream projects and models
+
+Facade Studios orchestrates ComfyUI, community H3 nodes, MiniMax H3 weights, the TriPRISM TurboFusion finetune, and the LightX2V/pytraveler H3 prompt rewriter. Those projects and model files retain their own licenses and terms. Review and accept the applicable upstream terms before downloading or using them.
+

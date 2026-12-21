@@ -1,0 +1,174 @@
+from __future__ import annotations
+
+from typing import Literal, Optional
+from pydantic import BaseModel, Field
+
+
+class AssetItem(BaseModel):
+    id: str
+    kind: Literal["picture", "audio", "video"]
+    name: str
+    filename: str
+    path: str
+    role: str = ""  # e.g. "Character Sheet: Protagonist", "Location: Alley", "Voice Ref"
+    width: Optional[int] = None
+    height: Optional[int] = None
+    duration_sec: Optional[float] = None
+
+
+class LoraConfig(BaseModel):
+    name: str
+    strength: float = 1.0
+    enabled: bool = True
+
+
+class ShotSections(BaseModel):
+    subject_definitions: str = ""
+    summary: str = ""
+    retention_analysis: str = ""
+    detailed_description: str = ""
+    overall_soundscape: str = "N/A"
+    non_diegetic_music: str = "<Audio 1> is reused as the soundtrack for this segment."
+
+
+class TakeResult(BaseModel):
+    id: str
+    seed: int
+    status: Literal["queued", "running", "completed", "failed", "cancelled"] = "queued"
+    video_url: Optional[str] = None
+    video_path: Optional[str] = None
+    last_frame_url: Optional[str] = None
+    last_frame_path: Optional[str] = None
+    upscaled_video_url: Optional[str] = None
+    upscaled_video_path: Optional[str] = None
+    error: Optional[str] = None
+    duration_ms: Optional[int] = None
+
+
+class Shot(BaseModel):
+    id: str
+    index: int
+    title: str = "Untitled Shot"
+    start_sec: float = 0.0
+    duration_sec: float = 12.0
+    mode: Literal["cut", "continue"] = "cut"
+    parent_shot_id: Optional[str] = None
+    parent_take_id: Optional[str] = None
+    overlap_frames: int = 39  # 22, 39, or 56
+    megapixels: float = 0.6
+    aspect_ratio: str = "16:9 (Widescreen)"
+    steps: int = 8
+    sampler: str = "lcm"
+    scheduler: str = "beta57"
+    model_name: str = "Sulphur3_10ErosMax_SingularityV2_TriPRISM_TurboFusion_realism_int8_convrot.safetensors"
+    use_sparse_attention: bool = True
+    loras: list[LoraConfig] = Field(default_factory=list)
+    picture_asset_ids: list[str] = Field(default_factory=list)
+    audio_asset_ids: list[str] = Field(default_factory=list)
+    use_album_slice: bool = True
+    sections: ShotSections = Field(default_factory=ShotSections)
+    raw_prompt: str = ""
+    yolo_batch_id: Optional[str] = None
+    yolo_original_prompt: str = ""
+    yolo_prompt_enhanced: bool = False
+    yolo_auto_assemble: bool = True
+    takes: list[TakeResult] = Field(default_factory=list)
+    approved_take_id: Optional[str] = None
+    status: Literal["draft", "rendering", "ready", "approved", "failed"] = "draft"
+
+
+class Project(BaseModel):
+    id: str
+    name: str
+    created_at: str
+    updated_at: str
+    album_filename: Optional[str] = None
+    album_path: Optional[str] = None
+    album_url: Optional[str] = None
+    album_duration_sec: float = 0.0
+    assets: list[AssetItem] = Field(default_factory=list)
+    shots: list[Shot] = Field(default_factory=list)
+    assembled_video_url: Optional[str] = None
+    takes_per_render: int = Field(default=4, ge=1, le=8)
+    project_prompt: str = ""
+    hf_sync_repo: str = ""
+    hf_sync_enabled: bool = False
+    last_hf_sync_at: Optional[str] = None
+    last_hf_sync_status: Optional[str] = None
+    sync_after_render: bool = False
+
+
+class CreateProjectRequest(BaseModel):
+    name: str
+
+
+class UpdateProjectSettingsRequest(BaseModel):
+    hf_sync_repo: Optional[str] = None
+    hf_sync_enabled: Optional[bool] = None
+    takes_per_render: Optional[int] = Field(default=None, ge=1, le=8)
+    project_prompt: Optional[str] = None
+
+
+class CreateShotRequest(BaseModel):
+    title: Optional[str] = None
+    start_sec: Optional[float] = None
+    duration_sec: float = 12.0
+    mode: Literal["cut", "continue"] = "cut"
+    parent_shot_id: Optional[str] = None
+    parent_take_id: Optional[str] = None
+    overlap_frames: int = 39
+
+
+class AutoSliceRequest(BaseModel):
+    shot_duration_sec: float = 12.0
+    max_shots: Optional[int] = None
+
+
+class RenderShotRequest(BaseModel):
+    num_takes: int = 4
+    base_seed: Optional[int] = None
+
+
+class ApproveTakeRequest(BaseModel):
+    take_id: str
+
+
+class RewritePromptRequest(BaseModel):
+    project_id: Optional[str] = None
+    idea: str
+    task: Literal["ref2av", "t2av", "i2av", "fl2av", "l2av"] = "ref2av"
+    duration_sec: float = 12.0
+    aspect_ratio: str = "16:9"
+    mode: Literal["cut", "continue"] = "cut"
+    overlap_frames: int = 39
+    picture_roles: list[str] = Field(default_factory=list)
+    picture_asset_ids: list[str] = Field(default_factory=list)
+    audio_roles: list[str] = Field(default_factory=list)
+    llm_base_url: Optional[str] = None
+    llm_model: Optional[str] = None
+    llm_api_key: Optional[str] = None
+
+
+class DownloadLoraRequest(BaseModel):
+    source: str
+    filename: Optional[str] = None
+
+
+class YoloShotItem(BaseModel):
+    title: Optional[str] = None
+    idea: str
+    duration_sec: float = 12.0
+    lora_name: str = ""
+    lora_strength: float = 1.0
+    picture_asset_ids: list[str] = Field(default_factory=list)
+    audio_asset_ids: list[str] = Field(default_factory=list)
+
+
+class YoloRunRequest(BaseModel):
+    shots: list[YoloShotItem]
+    megapixels: float = 0.6
+    aspect_ratio: str = "16:9 (Widescreen)"
+    steps: int = 8
+    overlap_frames: int = 39
+    use_album_slice: bool = True
+    auto_assemble: bool = True

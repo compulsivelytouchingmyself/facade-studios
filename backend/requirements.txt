@@ -1,0 +1,8 @@
+fastapi==0.115.6
+uvicorn[standard]==0.34.0
+python-multipart==0.0.20
+pydantic==2.10.4
+httpx==0.28.1
+websockets==14.1
+huggingface_hub>=0.28.0
+pillow>=11.0.0

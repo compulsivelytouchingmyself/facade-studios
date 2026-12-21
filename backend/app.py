@@ -1,0 +1,1077 @@
+"""Facade Studios — FastAPI backend and headless ComfyUI orchestrator."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import random
+import shutil
+import subprocess
+import time
+import uuid
+from contextlib import asynccontextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Optional
+
+import httpx
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+from PIL import Image
+
+from comfy_runner import (
+    COMFY_DIR,
+    build_h3_workflow_graph,
+    comfy_health,
+    comfy_object_info,
+    extract_last_frame_ffmpeg,
+    extract_tail_clip_ffmpeg,
+    h3_frame_count,
+    interrupt_comfy,
+    resolution_from_mp,
+    slice_audio_ffmpeg,
+    stage_file_to_comfy_input,
+    submit_and_wait,
+)
+from models import (
+    ApproveTakeRequest,
+    AssetItem,
+    AutoSliceRequest,
+    CreateProjectRequest,
+    CreateShotRequest,
+    DownloadLoraRequest,
+    LoraConfig,
+    Project,
+    RenderShotRequest,
+    RewritePromptRequest,
+    Shot,
+    ShotSections,
+    TakeResult,
+    UpdateProjectSettingsRequest,
+    YoloRunRequest,
+)
+from prompt_rewriter import compile_sections_to_prompt, enforce_exclusive_audio, rewrite_prompt
+
+
+DATA_ROOT = Path(os.environ.get("H3_DATA_ROOT", "/workspace/h3_studio_data")).expanduser()
+PROJECTS_DIR = DATA_ROOT / "projects"
+FRONTEND_DIST = Path(__file__).resolve().parent.parent / "frontend" / "dist"
+
+render_queue: asyncio.Queue[dict] = asyncio.Queue()
+cancelled_shots: set[str] = set()
+active_render_info: dict[str, str] = {"project_id": "", "shot_id": "", "take_id": "", "state": "idle"}
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _with_project_prompt(proj: Project, handwritten_prompt: str) -> str:
+    """Place persistent project direction before the individual shot request."""
+    project_prompt = proj.project_prompt.strip()
+    shot_prompt = handwritten_prompt.strip()
+    if not project_prompt:
+        return shot_prompt
+    return f"PROJECT-WIDE DIRECTION:\n{project_prompt}\n\nSHOT REQUEST:\n{shot_prompt}"
+
+
+def _project_dir(project_id: str) -> Path:
+    return PROJECTS_DIR / project_id
+
+
+def _project_json(project_id: str) -> Path:
+    return _project_dir(project_id) / "project.json"
+
+
+def load_project(project_id: str) -> Project:
+    p = _project_json(project_id)
+    if not p.is_file():
+        raise HTTPException(status_code=404, detail=f"Project {project_id!r} not found")
+    return Project.model_validate_json(p.read_text(encoding="utf-8"))
+
+
+def save_project(proj: Project) -> Project:
+    proj.updated_at = _now_iso()
+    p = _project_json(proj.id)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_suffix(".json.tmp")
+    tmp.write_text(proj.model_dump_json(indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, p)
+    return proj
+
+
+def _probe_gpu_stats() -> Optional[dict]:
+    """Query live GB10 GPU utilization, temperature, power, and unified memory."""
+    try:
+        out = subprocess.check_output(
+            [
+                "nvidia-smi",
+                "--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw",
+                "--format=csv,noheader,nounits",
+            ],
+            text=True,
+            timeout=2.0,
+        ).strip()
+        if not out:
+            return None
+        parts = [p.strip() for p in out.splitlines()[0].split(",")]
+        def _num(val: str, default: float = 0.0) -> float:
+            try:
+                return float(val)
+            except Exception:
+                return default
+
+        gpu_util = _num(parts[1]) if len(parts) > 1 else 0.0
+        mem_used_mb = _num(parts[2], -1.0) if len(parts) > 2 else -1.0
+        mem_total_mb = _num(parts[3], -1.0) if len(parts) > 3 else -1.0
+        temp_c = _num(parts[4]) if len(parts) > 4 else 0.0
+        power_w = _num(parts[5]) if len(parts) > 5 else 0.0
+
+        # GB10 unified memory often reports N/A in nvidia-smi; fall back to /proc/meminfo
+        if mem_total_mb <= 0 and Path("/proc/meminfo").is_file():
+            meminfo = {}
+            for line in Path("/proc/meminfo").read_text().splitlines():
+                if ":" in line:
+                    k, v = line.split(":", 1)
+                    meminfo[k.strip()] = float(v.strip().split()[0]) / 1024.0  # MB
+            mem_total_mb = meminfo.get("MemTotal", 0.0)
+            mem_avail_mb = meminfo.get("MemAvailable", 0.0)
+            mem_used_mb = max(0.0, mem_total_mb - mem_avail_mb)
+
+        return {
+            "name": parts[0] if parts else "NVIDIA GB10",
+            "gpu_util": round(gpu_util, 1),
+            "mem_used_gb": round(max(0.0, mem_used_mb) / 1024.0, 1),
+            "mem_total_gb": round(max(0.0, mem_total_mb) / 1024.0, 1),
+            "temp_c": round(temp_c, 0),
+            "power_w": round(power_w, 1),
+        }
+    except Exception:
+        return None
+
+
+def _sync_project_to_hf_sync(project_id: str) -> Project:
+    """Sync the entire Studio project store to the configured Hugging Face Bucket."""
+    proj = load_project(project_id)
+    target = proj.hf_sync_repo.strip()
+    if not target:
+        raise ValueError("No Hugging Face bucket configured (e.g. hf://buckets/username/bucketname).")
+
+    hf_bin = shutil.which("hf") or "/venv/main/bin/hf"
+
+    if target.startswith("hf://buckets/") or "/" in target:
+        bucket_uri = target if target.startswith("hf://buckets/") else f"hf://buckets/{target.lstrip('/')}"
+        bucket_dest = bucket_uri.rstrip("/")
+        cmd = [hf_bin, "sync", str(PROJECTS_DIR), bucket_dest]
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+        if proc.returncode != 0:
+            raise RuntimeError(proc.stderr.strip() or proc.stdout.strip() or f"hf sync exited {proc.returncode}")
+    else:
+        raise ValueError("Bucket target must be hf://buckets/username/bucketname or username/bucketname")
+
+    proj.last_hf_sync_at = _now_iso()
+    proj.last_hf_sync_status = f"Full Studio backup synced to {bucket_dest}"
+    return save_project(proj)
+
+
+def _probe_audio_duration(path: Path) -> float:
+    cmd = [
+        "ffprobe", "-v", "error", "-show_entries", "format=duration",
+        "-of", "default=noprint_wrappers=1:nokey=1", str(path),
+    ]
+    out = subprocess.check_output(cmd, text=True).strip()
+    return float(out)
+
+
+async def _render_single_shot(project_id: str, shot_id: str) -> Optional[str]:
+    """Render all queued takes for one shot; returns the first completed take_id (or approved_take_id)."""
+    cancelled_shots.discard(shot_id)
+    proj = load_project(project_id)
+    shot = next((s for s in proj.shots if s.id == shot_id), None)
+    if shot is None:
+        return None
+
+    shot.status = "rendering"
+    save_project(proj)
+
+    width, height = resolution_from_mp(shot.megapixels, shot.aspect_ratio)
+    frames = h3_frame_count(shot.duration_sec)
+    prompt_text = shot.raw_prompt.strip() or compile_sections_to_prompt(shot.sections)
+
+    asset_map = {a.id: a for a in proj.assets}
+    pic_rels: list[str] = []
+    for aid in shot.picture_asset_ids:
+        asset = asset_map.get(aid)
+        if asset and Path(asset.path).is_file():
+            pic_rels.append(stage_file_to_comfy_input(asset.path, f"{project_id}/refs"))
+
+    aud_rels: list[str] = []
+    if shot.use_album_slice and proj.album_path and Path(proj.album_path).is_file():
+        slice_wav = _project_dir(project_id) / "shots" / shot.id / "album_slice.wav"
+        slice_audio_ffmpeg(Path(proj.album_path), slice_wav, shot.start_sec, shot.duration_sec)
+        aud_rels.append(stage_file_to_comfy_input(slice_wav, f"{project_id}/{shot.id}"))
+
+    for aid in shot.audio_asset_ids:
+        asset = asset_map.get(aid)
+        if asset and Path(asset.path).is_file():
+            aud_rels.append(stage_file_to_comfy_input(asset.path, f"{project_id}/refs"))
+
+    prompt_text = enforce_exclusive_audio(prompt_text, len(aud_rels))
+
+    cont_rel: Optional[str] = None
+    if shot.mode == "continue" and shot.parent_shot_id and shot.parent_take_id:
+        parent_shot = next((s for s in proj.shots if s.id == shot.parent_shot_id), None)
+        if parent_shot:
+            parent_take = next((t for t in parent_shot.takes if t.id == shot.parent_take_id), None)
+            if parent_take and parent_take.video_path and Path(parent_take.video_path).is_file():
+                tail_mp4 = _project_dir(project_id) / "shots" / shot.id / "parent_tail.mp4"
+                extract_tail_clip_ffmpeg(Path(parent_take.video_path), tail_mp4, shot.overlap_frames)
+                cont_rel = stage_file_to_comfy_input(tail_mp4, f"{project_id}/{shot.id}")
+
+    audio_loader_type = "VHS_LoadAudioUpload"
+    try:
+        info = await comfy_object_info("VHS_LoadAudioUpload")
+        if "VHS_LoadAudioUpload" not in info:
+            audio_loader_type = "LoadAudio"
+    except Exception:
+        pass
+
+    first_completed_id: Optional[str] = None
+    for take in shot.takes:
+        # Check if user already approved a winning take for this shot
+        latest_proj = load_project(project_id)
+        latest_shot = next((s for s in latest_proj.shots if s.id == shot_id), None)
+        if shot_id in cancelled_shots or (latest_shot and latest_shot.approved_take_id):
+            for rem in latest_shot.takes if latest_shot else shot.takes:
+                if rem.status in ("queued", "running"):
+                    rem.status = "cancelled"
+                    rem.error = "Cancelled: winning take already approved"
+            save_project(latest_proj)
+            return latest_shot.approved_take_id if latest_shot else first_completed_id
+
+        if take.status == "completed":
+            first_completed_id = first_completed_id or take.id
+            continue
+
+        take.status = "running"
+        save_project(proj)
+        active_render_info.update({
+            "project_id": project_id,
+            "shot_id": shot_id,
+            "take_id": take.id,
+            "state": "rendering",
+        })
+        t0 = time.monotonic()
+        try:
+            graph = build_h3_workflow_graph(
+                prompt_text=prompt_text,
+                seed=take.seed,
+                width=width,
+                height=height,
+                frames=frames,
+                steps=shot.steps,
+                sampler=shot.sampler,
+                scheduler=shot.scheduler,
+                model_name=shot.model_name,
+                use_sparse_attention=shot.use_sparse_attention,
+                loras=[l.model_dump() for l in shot.loras],
+                picture_rel_paths=pic_rels,
+                audio_rel_paths=aud_rels,
+                filename_prefix=f"h3studio/{project_id}/{shot.id}/{take.id}",
+                continuation_video_rel=cont_rel,
+                overlap_frames=shot.overlap_frames,
+                audio_loader_type=audio_loader_type,
+            )
+            outputs = await submit_and_wait(graph)
+            out_src = outputs[0]
+            take_dir = _project_dir(project_id) / "shots" / shot.id
+            take_dir.mkdir(parents=True, exist_ok=True)
+            dst_mp4 = take_dir / f"{take.id}.mp4"
+            shutil.copy2(out_src, dst_mp4)
+            last_png = take_dir / f"{take.id}_last.png"
+            extract_last_frame_ffmpeg(dst_mp4, last_png)
+
+            take.video_path = str(dst_mp4)
+            take.video_url = f"/media/projects/{project_id}/shots/{shot.id}/{take.id}.mp4"
+            take.last_frame_path = str(last_png)
+            take.last_frame_url = f"/media/projects/{project_id}/shots/{shot.id}/{take.id}_last.png"
+            take.status = "completed"
+            take.duration_ms = int((time.monotonic() - t0) * 1000)
+            first_completed_id = first_completed_id or take.id
+        except Exception as exc:
+            if shot_id in cancelled_shots:
+                take.status = "cancelled"
+                take.error = "Cancelled: winning take already approved"
+            else:
+                take.status = "failed"
+                take.error = str(exc)
+
+        # Re-read in case approve_take ran concurrently during submit_and_wait
+        latest_proj = load_project(project_id)
+        latest_shot = next((s for s in latest_proj.shots if s.id == shot_id), None)
+        if latest_shot:
+            for idx_t, t_item in enumerate(latest_shot.takes):
+                if t_item.id == take.id:
+                    latest_shot.takes[idx_t] = take
+                    break
+            proj = latest_proj
+            shot = latest_shot
+        save_project(proj)
+
+    if shot_id not in cancelled_shots and not shot.approved_take_id:
+        any_ok = any(t.status == "completed" for t in shot.takes)
+        shot.status = "ready" if any_ok else "failed"
+        save_project(proj)
+    return shot.approved_take_id or first_completed_id
+
+
+async def _run_yolo_batch(project_id: str, shot_ids: list[str], auto_assemble: bool) -> None:
+    """Execute a full YOLO continuous chain: enhance prompt -> 1 take -> approve -> chain overlap."""
+    first_proj = load_project(project_id)
+    first_shot = next((s for s in first_proj.shots if s.id == shot_ids[0]), None) if shot_ids else None
+    prev_shot_id: Optional[str] = first_shot.parent_shot_id if first_shot else None
+    prev_take_id: Optional[str] = first_shot.parent_take_id if first_shot else None
+
+    for idx, sid in enumerate(shot_ids):
+        proj = load_project(project_id)
+        shot = next((s for s in proj.shots if s.id == sid), None)
+        if not shot:
+            continue
+
+        if prev_shot_id and prev_take_id:
+            shot.mode = "continue"
+            shot.parent_shot_id = prev_shot_id
+            shot.parent_take_id = prev_take_id
+        else:
+            shot.mode = "cut"
+
+        # Auto-enhance the user's plain idea using the prompt rewriter
+        idea = (
+            shot.yolo_original_prompt
+            or shot.raw_prompt
+            or shot.sections.detailed_description
+            or shot.title
+        ).strip()
+        asset_map = {a.id: a for a in proj.assets}
+        pic_roles: list[str] = []
+        pic_paths: list[str] = []
+        for aid in shot.picture_asset_ids:
+            asset = asset_map.get(aid)
+            if asset:
+                pic_roles.append(asset.role or asset.name)
+                if Path(asset.path).is_file():
+                    pic_paths.append(asset.path)
+        aud_roles: list[str] = []
+        if shot.use_album_slice and proj.album_filename:
+            aud_roles.append(f"Album slice ({shot.start_sec:.1f}s-{shot.start_sec + shot.duration_sec:.1f}s)")
+        for aid in shot.audio_asset_ids:
+            asset = asset_map.get(aid)
+            if asset:
+                aud_roles.append(asset.role or asset.name)
+
+        already_enhanced = shot.yolo_prompt_enhanced or bool(
+            shot.sections.subject_definitions.strip() and shot.sections.detailed_description.strip()
+        )
+        if not already_enhanced:
+            active_render_info.update({
+                "project_id": project_id,
+                "shot_id": sid,
+                "take_id": "enhancing-prompt",
+                "state": "rendering",
+            })
+            try:
+                sections, compiled, _source = await rewrite_prompt(
+                    idea=_with_project_prompt(proj, idea),
+                    task="ref2av",
+                    duration_sec=shot.duration_sec,
+                    aspect_ratio=shot.aspect_ratio,
+                    mode=shot.mode,
+                    overlap_frames=shot.overlap_frames,
+                    picture_roles=pic_roles,
+                    picture_paths=pic_paths,
+                    audio_roles=aud_roles,
+                )
+                shot.sections = sections
+                shot.raw_prompt = compiled
+                shot.yolo_prompt_enhanced = True
+            except Exception:
+                pass
+        save_project(proj)
+
+        take_id = await _render_single_shot(project_id, sid)
+        if not take_id:
+            break
+
+        # Auto-approve the single take and carry forward into the next shot
+        proj = load_project(project_id)
+        shot = next((s for s in proj.shots if s.id == sid), None)
+        if shot:
+            shot.approved_take_id = take_id
+            shot.status = "approved"
+            save_project(proj)
+            if proj.hf_sync_enabled and proj.hf_sync_repo.strip():
+                try:
+                    await asyncio.to_thread(_sync_project_to_hf_sync, project_id)
+                except Exception as sync_exc:
+                    latest = load_project(project_id)
+                    latest.last_hf_sync_status = f"Sync error: {sync_exc}"
+                    save_project(latest)
+        prev_shot_id = sid
+        prev_take_id = take_id
+
+    if auto_assemble:
+        try:
+            assemble_feature(project_id)
+        except Exception:
+            pass
+
+async def _render_worker() -> None:
+    """Single-GPU background worker executing normal and YOLO render jobs."""
+    while True:
+        job = await render_queue.get()
+        try:
+            kind = job.get("kind", "normal")
+            project_id = job["project_id"]
+            if kind == "yolo":
+                await _run_yolo_batch(
+                    project_id=project_id,
+                    shot_ids=job["shot_ids"],
+                    auto_assemble=bool(job.get("auto_assemble", True)),
+                )
+            else:
+                await _render_single_shot(project_id, job["shot_id"])
+            proj = load_project(project_id)
+            sync_project_ids: set[str] = set()
+            if (proj.hf_sync_enabled or proj.sync_after_render) and proj.hf_sync_repo.strip():
+                sync_project_ids.add(proj.id)
+            for project_dir in PROJECTS_DIR.iterdir() if PROJECTS_DIR.is_dir() else []:
+                project_file = project_dir / "project.json"
+                if not project_file.is_file():
+                    continue
+                try:
+                    pending = Project.model_validate_json(project_file.read_text(encoding="utf-8"))
+                    if pending.sync_after_render and pending.hf_sync_repo.strip():
+                        sync_project_ids.add(pending.id)
+                except Exception:
+                    continue
+            for sync_project_id in sync_project_ids:
+                try:
+                    await asyncio.to_thread(_sync_project_to_hf_sync, sync_project_id)
+                    synced = load_project(sync_project_id)
+                    synced.sync_after_render = False
+                    save_project(synced)
+                except Exception as sync_exc:
+                    p_latest = load_project(sync_project_id)
+                    p_latest.last_hf_sync_status = f"Sync error: {sync_exc}"
+                    save_project(p_latest)
+        except Exception:
+            pass
+        finally:
+            active_render_info.update({"project_id": "", "shot_id": "", "take_id": "", "state": "idle"})
+            render_queue.task_done()
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    PROJECTS_DIR.mkdir(parents=True, exist_ok=True)
+    worker = asyncio.create_task(_render_worker())
+    yield
+    worker.cancel()
+
+
+app = FastAPI(title="Facade Studios", lifespan=lifespan)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+PROJECTS_DIR.mkdir(parents=True, exist_ok=True)
+app.mount("/media/projects", StaticFiles(directory=str(PROJECTS_DIR)), name="media_projects")
+
+
+@app.get("/api/system/status")
+async def system_status():
+    comfy = await comfy_health()
+    models_dir = COMFY_DIR / "models"
+    available_unets = sorted(
+        p.name for p in (models_dir / "diffusion_models").glob("*.safetensors")
+    ) if (models_dir / "diffusion_models").is_dir() else []
+    loras_root = models_dir / "loras"
+    available_loras = sorted(
+        p.relative_to(loras_root).as_posix()
+        for p in loras_root.rglob("*.safetensors")
+        if _is_valid_safetensors(p)
+    ) if loras_root.is_dir() else []
+    return {
+        "comfy": comfy,
+        "gpu": _probe_gpu_stats(),
+        "queue_depth": render_queue.qsize(),
+        "active_render": active_render_info,
+        "available_unets": available_unets,
+        "available_loras": available_loras,
+        "data_root": str(DATA_ROOT),
+    }
+
+
+@app.get("/api/projects", response_model=list[Project])
+def list_projects():
+    items: list[Project] = []
+    for pdir in sorted(PROJECTS_DIR.iterdir()) if PROJECTS_DIR.is_dir() else []:
+        pjson = pdir / "project.json"
+        if pjson.is_file():
+            try:
+                items.append(Project.model_validate_json(pjson.read_text(encoding="utf-8")))
+            except Exception:
+                pass
+    items.sort(key=lambda x: x.updated_at, reverse=True)
+    return items
+
+
+@app.post("/api/projects", response_model=Project)
+def create_project(req: CreateProjectRequest):
+    pid = f"proj-{uuid.uuid4().hex[:8]}"
+    now = _now_iso()
+    proj = Project(id=pid, name=req.name.strip() or "Untitled Film", created_at=now, updated_at=now)
+    return save_project(proj)
+
+
+@app.get("/api/projects/{project_id}", response_model=Project)
+def get_project(project_id: str):
+    return load_project(project_id)
+
+
+@app.patch("/api/projects/{project_id}/settings", response_model=Project)
+def update_project_settings(project_id: str, req: UpdateProjectSettingsRequest):
+    proj = load_project(project_id)
+    if req.hf_sync_repo is not None:
+        proj.hf_sync_repo = req.hf_sync_repo.strip()
+    if req.hf_sync_enabled is not None:
+        proj.hf_sync_enabled = req.hf_sync_enabled
+    if req.takes_per_render is not None:
+        proj.takes_per_render = req.takes_per_render
+    if req.project_prompt is not None:
+        proj.project_prompt = req.project_prompt.strip()
+    return save_project(proj)
+
+
+@app.post("/api/projects/{project_id}/sync-hf", response_model=Project)
+async def sync_project_hf(project_id: str):
+    try:
+        synced = await asyncio.to_thread(_sync_project_to_hf_sync, project_id)
+        if active_render_info.get("state") == "rendering":
+            synced = load_project(project_id)
+            synced.sync_after_render = True
+            synced.last_hf_sync_status = "Current files synced; final rendered clips will sync when this render chain finishes."
+            return save_project(synced)
+        return synced
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/api/projects/{project_id}/album", response_model=Project)
+async def upload_album(project_id: str, file: UploadFile = File(...)):
+    proj = load_project(project_id)
+    assets_dir = _project_dir(project_id) / "album"
+    assets_dir.mkdir(parents=True, exist_ok=True)
+    fname = Path(file.filename or "album.mp3").name
+    dst = assets_dir / fname
+    with dst.open("wb") as handle:
+        while chunk := await file.read(1024 * 1024):
+            handle.write(chunk)
+    dur = _probe_audio_duration(dst)
+    proj.album_filename = fname
+    proj.album_path = str(dst)
+    proj.album_url = f"/media/projects/{project_id}/album/{fname}"
+    proj.album_duration_sec = dur
+    return save_project(proj)
+
+
+@app.get("/api/projects/{project_id}/shots/{shot_id}/audio-preview")
+async def shot_audio_preview(project_id: str, shot_id: str):
+    """Return the exact album slice assigned to a shot as a scrub-friendly audio file."""
+    proj = load_project(project_id)
+    shot = next((item for item in proj.shots if item.id == shot_id), None)
+    if shot is None:
+        raise HTTPException(status_code=404, detail="Shot not found")
+    if not proj.album_path or not Path(proj.album_path).is_file():
+        raise HTTPException(status_code=404, detail="No album audio is loaded")
+
+    start_ms = round(shot.start_sec * 1000)
+    duration_ms = round(shot.duration_sec * 1000)
+    preview_dir = _project_dir(project_id) / "shots" / shot.id
+    preview_path = preview_dir / f"audio_preview_{start_ms}_{duration_ms}.wav"
+    if not preview_path.is_file():
+        await asyncio.to_thread(
+            slice_audio_ffmpeg,
+            Path(proj.album_path),
+            preview_path,
+            shot.start_sec,
+            shot.duration_sec,
+        )
+    return FileResponse(
+        preview_path,
+        media_type="audio/wav",
+        filename=f"{shot.title or shot.id}_audio_preview.wav",
+    )
+
+
+@app.post("/api/projects/{project_id}/auto-slice", response_model=Project)
+def auto_slice_album(project_id: str, req: AutoSliceRequest):
+    proj = load_project(project_id)
+    if proj.album_duration_sec <= 0:
+        raise HTTPException(status_code=400, detail="Upload an album audio track first.")
+    step = max(3.0, min(15.0, float(req.shot_duration_sec)))
+    cursor = 0.0
+    idx = len(proj.shots) + 1
+    created = 0
+    while cursor < proj.album_duration_sec - 0.5:
+        if req.max_shots and created >= req.max_shots:
+            break
+        dur = min(step, proj.album_duration_sec - cursor)
+        if dur < 2.0:
+            break
+        sid = f"shot-{uuid.uuid4().hex[:8]}"
+        shot = Shot(
+            id=sid,
+            index=idx,
+            title=f"Shot {idx:03d}",
+            start_sec=round(cursor, 2),
+            duration_sec=round(dur, 2),
+            mode="cut",
+        )
+        proj.shots.append(shot)
+        cursor += dur
+        idx += 1
+        created += 1
+    return save_project(proj)
+
+
+@app.post("/api/projects/{project_id}/assets/upload", response_model=Project)
+async def upload_asset(
+    project_id: str,
+    kind: str = Form(...),
+    role: str = Form(""),
+    file: UploadFile = File(...),
+):
+    proj = load_project(project_id)
+    if kind not in {"picture", "audio", "video"}:
+        raise HTTPException(status_code=400, detail="kind must be picture, audio, or video")
+    assets_dir = _project_dir(project_id) / "assets"
+    assets_dir.mkdir(parents=True, exist_ok=True)
+    orig = Path(file.filename or f"asset_{uuid.uuid4().hex[:6]}").name
+    aid = f"asset-{uuid.uuid4().hex[:8]}"
+    dst = assets_dir / f"{aid}_{orig}"
+    with dst.open("wb") as handle:
+        while chunk := await file.read(1024 * 1024):
+            handle.write(chunk)
+
+    width = height = None
+    dur = None
+    if kind == "picture":
+        try:
+            with Image.open(dst) as im:
+                width, height = im.size
+        except Exception:
+            pass
+    elif kind in {"audio", "video"}:
+        try:
+            dur = _probe_audio_duration(dst)
+        except Exception:
+            pass
+
+    proj.assets.append(AssetItem(
+        id=aid,
+        kind=kind,  # type: ignore[arg-type]
+        name=orig,
+        filename=dst.name,
+        path=str(dst),
+        role=role,
+        width=width,
+        height=height,
+        duration_sec=dur,
+    ))
+    return save_project(proj)
+
+
+@app.post("/api/projects/{project_id}/shots", response_model=Project)
+def create_shot(project_id: str, req: CreateShotRequest):
+    proj = load_project(project_id)
+    idx = len(proj.shots) + 1
+    if req.start_sec is not None:
+        start = req.start_sec
+    elif proj.shots:
+        last = proj.shots[-1]
+        start = round(last.start_sec + last.duration_sec, 2)
+    else:
+        start = 0.0
+
+    # Inherit picture assets from previous shot for visual continuity
+    inherited_pics = list(proj.shots[-1].picture_asset_ids) if proj.shots else []
+    shot = Shot(
+        id=f"shot-{uuid.uuid4().hex[:8]}",
+        index=idx,
+        title=req.title or f"Shot {idx:03d}",
+        start_sec=start,
+        duration_sec=min(15.0, max(2.0, req.duration_sec)),
+        mode=req.mode,
+        parent_shot_id=req.parent_shot_id,
+        parent_take_id=req.parent_take_id,
+        overlap_frames=req.overlap_frames,
+        picture_asset_ids=inherited_pics,
+    )
+    proj.shots.append(shot)
+    return save_project(proj)
+
+
+@app.patch("/api/projects/{project_id}/shots/{shot_id}", response_model=Project)
+def update_shot(project_id: str, shot_id: str, updated: Shot):
+    proj = load_project(project_id)
+    for i, s in enumerate(proj.shots):
+        if s.id == shot_id:
+            updated.id = shot_id
+            if not updated.raw_prompt.strip() and any([
+                updated.sections.subject_definitions,
+                updated.sections.detailed_description,
+            ]):
+                updated.raw_prompt = compile_sections_to_prompt(updated.sections)
+            proj.shots[i] = updated
+            return save_project(proj)
+    raise HTTPException(status_code=404, detail="Shot not found")
+
+
+@app.post("/api/prompt/rewrite")
+async def api_rewrite_prompt(req: RewritePromptRequest):
+    picture_paths: list[str] = []
+    project = load_project(req.project_id) if req.project_id else None
+    if project and req.picture_asset_ids:
+        assets = {asset.id: asset for asset in project.assets if asset.kind == "picture"}
+        for asset_id in req.picture_asset_ids:
+            asset = assets.get(asset_id)
+            if asset and Path(asset.path).is_file():
+                picture_paths.append(asset.path)
+    sections, compiled, source = await rewrite_prompt(
+        idea=_with_project_prompt(project, req.idea) if project else req.idea,
+        task=req.task,
+        duration_sec=req.duration_sec,
+        aspect_ratio=req.aspect_ratio,
+        mode=req.mode,
+        overlap_frames=req.overlap_frames,
+        picture_roles=req.picture_roles,
+        picture_paths=picture_paths,
+        audio_roles=req.audio_roles,
+        llm_base_url=req.llm_base_url,
+        llm_model=req.llm_model,
+        llm_api_key=req.llm_api_key,
+    )
+    return {"sections": sections, "compiled_prompt": compiled, "source": source}
+
+
+@app.post("/api/projects/{project_id}/shots/{shot_id}/render", response_model=Project)
+async def queue_shot_render(project_id: str, shot_id: str, req: RenderShotRequest):
+    proj = load_project(project_id)
+    shot = next((s for s in proj.shots if s.id == shot_id), None)
+    if not shot:
+        raise HTTPException(status_code=404, detail="Shot not found")
+
+    base_seed = req.base_seed if req.base_seed is not None else random.randint(1, 2**31 - 1)
+    is_yolo_shot = bool(shot.yolo_batch_id) or any(t.id.startswith("yolo-") for t in shot.takes)
+    if is_yolo_shot:
+        shot.takes = [
+            TakeResult(id=f"yolo-{uuid.uuid4().hex[:6]}", seed=base_seed, status="queued")
+        ]
+        shot.approved_take_id = None
+        shot.status = "rendering"
+
+        ordered = sorted(proj.shots, key=lambda item: item.index)
+        if shot.yolo_batch_id:
+            remaining = [
+                item for item in ordered
+                if item.yolo_batch_id == shot.yolo_batch_id and item.index >= shot.index
+            ]
+        else:
+            # Compatibility for YOLO batches created before batch IDs were persisted.
+            remaining = []
+            started = False
+            for item in ordered:
+                if item.id == shot.id:
+                    started = True
+                if not started:
+                    continue
+                if not any(t.id.startswith("yolo-") for t in item.takes):
+                    break
+                if item.id == shot.id or not item.approved_take_id:
+                    remaining.append(item)
+
+        save_project(proj)
+        await render_queue.put({
+            "kind": "yolo",
+            "project_id": project_id,
+            "shot_ids": [item.id for item in remaining],
+            "auto_assemble": shot.yolo_auto_assemble,
+        })
+        return proj
+
+    n = max(1, min(8, int(req.num_takes)))
+    shot.takes = [
+        TakeResult(id=f"take-{i + 1}-{uuid.uuid4().hex[:6]}", seed=base_seed + i * 1000, status="queued")
+        for i in range(n)
+    ]
+    shot.status = "rendering"
+    save_project(proj)
+    await render_queue.put({"kind": "normal", "project_id": project_id, "shot_id": shot_id})
+    return proj
+
+
+@app.post("/api/projects/{project_id}/yolo-run", response_model=Project)
+async def queue_yolo_run(project_id: str, req: YoloRunRequest):
+    if not req.shots:
+        raise HTTPException(status_code=400, detail="Add at least one shot for YOLO mode.")
+    proj = load_project(project_id)
+    cursor = round(proj.shots[-1].start_sec + proj.shots[-1].duration_sec, 2) if proj.shots else 0.0
+    base_idx = len(proj.shots) + 1
+    created_ids: list[str] = []
+    batch_id = f"yolo-batch-{uuid.uuid4().hex[:8]}"
+
+    for i, item in enumerate(req.shots):
+        sid = f"shot-{uuid.uuid4().hex[:8]}"
+        dur = min(15.0, max(2.0, float(item.duration_sec)))
+        loras = [LoraConfig(name=item.lora_name, strength=item.lora_strength, enabled=True)] if item.lora_name else []
+        shot = Shot(
+            id=sid,
+            index=base_idx + i,
+            title=(item.title or f"YOLO {base_idx + i:03d}").strip(),
+            start_sec=cursor,
+            duration_sec=dur,
+            mode="cut" if i == 0 else "continue",
+            overlap_frames=req.overlap_frames,
+            megapixels=req.megapixels,
+            aspect_ratio=req.aspect_ratio,
+            steps=req.steps,
+            loras=loras,
+            picture_asset_ids=list(item.picture_asset_ids),
+            audio_asset_ids=list(item.audio_asset_ids),
+            use_album_slice=req.use_album_slice,
+            raw_prompt=item.idea.strip(),
+            yolo_batch_id=batch_id,
+            yolo_original_prompt=item.idea.strip(),
+            yolo_auto_assemble=req.auto_assemble,
+            takes=[TakeResult(id=f"yolo-{uuid.uuid4().hex[:6]}", seed=random.randint(1, 2**31 - 1), status="queued")],
+            status="rendering",
+        )
+        proj.shots.append(shot)
+        created_ids.append(sid)
+        cursor = round(cursor + dur, 2)
+
+    save_project(proj)
+    await render_queue.put({
+        "kind": "yolo",
+        "project_id": project_id,
+        "shot_ids": created_ids,
+        "auto_assemble": req.auto_assemble,
+    })
+    return proj
+
+
+@app.post("/api/projects/{project_id}/shots/{shot_id}/approve", response_model=Project)
+async def approve_take(project_id: str, shot_id: str, req: ApproveTakeRequest):
+    proj = load_project(project_id)
+    shot = next((s for s in proj.shots if s.id == shot_id), None)
+    if not shot:
+        raise HTTPException(status_code=404, detail="Shot not found")
+    take = next((t for t in shot.takes if t.id == req.take_id and t.status == "completed"), None)
+    if not take:
+        raise HTTPException(status_code=400, detail="Completed take not found")
+
+    shot.approved_take_id = take.id
+    shot.status = "approved"
+
+    # Cancel any remaining queued or running takes on this shot
+    had_pending = False
+    for t in shot.takes:
+        if t.id != take.id and t.status in ("queued", "running"):
+            t.status = "cancelled"
+            t.error = "Cancelled: winning take approved"
+            had_pending = True
+
+    if had_pending or active_render_info.get("shot_id") == shot_id:
+        cancelled_shots.add(shot_id)
+        if active_render_info.get("shot_id") == shot_id and active_render_info.get("state") == "rendering":
+            await interrupt_comfy()
+
+    return save_project(proj)
+
+
+@app.post("/api/projects/{project_id}/assemble", response_model=Project)
+def assemble_feature(project_id: str):
+    proj = load_project(project_id)
+    approved_clips: list[Path] = []
+    for s in sorted(proj.shots, key=lambda x: x.index):
+        if not s.approved_take_id:
+            continue
+        t = next((tk for tk in s.takes if tk.id == s.approved_take_id), None)
+        if t and t.video_path and Path(t.video_path).is_file():
+            approved_clips.append(Path(t.video_path))
+    if not approved_clips:
+        raise HTTPException(status_code=400, detail="No approved takes to assemble.")
+
+    out_dir = _project_dir(project_id) / "final"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    concat_txt = out_dir / "concat.txt"
+    concat_txt.write_text(
+        "".join(f"file '{c.as_posix()}'\n" for c in approved_clips),
+        encoding="utf-8",
+    )
+    video_only = out_dir / "master_video_only.mp4"
+    subprocess.run(
+        ["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", str(concat_txt), "-c", "copy", str(video_only)],
+        check=True, capture_output=True,
+    )
+    master = out_dir / "master_feature.mp4"
+    if proj.album_path and Path(proj.album_path).is_file():
+        subprocess.run(
+            [
+                "ffmpeg", "-y",
+                "-i", str(video_only),
+                "-i", str(proj.album_path),
+                "-map", "0:v:0", "-map", "1:a:0",
+                "-c:v", "copy", "-c:a", "aac", "-b:a", "256k", "-shortest",
+                str(master),
+            ],
+            check=True, capture_output=True,
+        )
+    else:
+        shutil.copy2(video_only, master)
+
+    proj.assembled_video_url = f"/media/projects/{project_id}/final/master_feature.mp4"
+    return save_project(proj)
+
+
+def _is_valid_safetensors(path: Path) -> bool:
+    """Verify a file has a valid Safetensors binary header (not an HTML error/blob page)."""
+    try:
+        with path.open("rb") as f:
+            raw = f.read(16)
+        if len(raw) < 10:
+            return False
+        hdr_len = int.from_bytes(raw[:8], "little")
+        return 2 <= hdr_len <= 64 * 1024 * 1024 and raw[8:9] == b"{"
+    except Exception:
+        return False
+
+
+async def _resolve_lora_download_url(source: str) -> tuple[str, str, dict[str, str]]:
+    """Resolve CivitAI model-page URLs and HF /blob/ or repo URLs into a direct .safetensors download."""
+    from urllib.parse import parse_qsl, quote, unquote, urlparse
+
+    src = source.strip()
+    parsed = urlparse(src)
+    host = (parsed.hostname or "").lower()
+    headers: dict[str, str] = {}
+    suggested_name = ""
+
+    civitai_hosts = {"civitai.com", "www.civitai.com", "civitai.red", "www.civitai.red", "civitai.green", "civitai.work"}
+    if host in civitai_hosts:
+        token = os.environ.get("CIVITAI_TOKEN") or os.environ.get("CIVITAI_API_TOKEN") or os.environ.get("CIVITAI_API_KEY") or ""
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        import re
+        download_match = re.search(r"/api/download/models/(\d+)", parsed.path, flags=re.I)
+        page_match = re.search(r"/models/(\d+)", parsed.path, flags=re.I)
+        if not download_match and page_match:
+            api_base = f"https://{host}/api/v1"
+            query = dict(parse_qsl(parsed.query, keep_blank_values=True))
+            version_id = query.get("modelVersionId")
+            async with httpx.AsyncClient(timeout=20.0, follow_redirects=True) as client:
+                if not version_id:
+                    r = await client.get(f"{api_base}/models/{page_match.group(1)}", headers=headers)
+                    r.raise_for_status()
+                    versions = r.json().get("modelVersions") or []
+                    if not versions:
+                        raise HTTPException(status_code=400, detail="CivitAI returned no versions for that model page.")
+                    version_id = str(versions[0].get("id") or "")
+                vr = await client.get(f"{api_base}/model-versions/{version_id}", headers=headers)
+                vr.raise_for_status()
+                files = [f for f in (vr.json().get("files") or []) if str(f.get("name") or "").lower().endswith(".safetensors")]
+                if not files:
+                    raise HTTPException(status_code=400, detail="That CivitAI version has no .safetensors file.")
+                chosen = next((f for f in files if f.get("primary")), files[0])
+                suggested_name = str(chosen.get("name") or "")
+                src = f"https://{host}/api/download/models/{version_id}?fileId={chosen['id']}"
+        return src, suggested_name, headers
+
+    if host in {"huggingface.co", "www.huggingface.co"}:
+        token = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN") or ""
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        parts = [unquote(p) for p in parsed.path.split("/") if p]
+        if len(parts) >= 5 and parts[2] in {"blob", "resolve"}:
+            repo_id = f"{parts[0]}/{parts[1]}"
+            rev = parts[3]
+            fname_path = "/".join(parts[4:])
+            suggested_name = Path(fname_path).name
+            src = f"https://huggingface.co/{repo_id}/resolve/{quote(rev, safe='')}/{quote(fname_path, safe='/')}?download=true"
+        elif len(parts) == 2:
+            from huggingface_hub import list_repo_files
+            repo_id = f"{parts[0]}/{parts[1]}"
+            st_files = sorted(n for n in list_repo_files(repo_id, token=token or None) if n.lower().endswith(".safetensors"))
+            if len(st_files) == 1:
+                suggested_name = Path(st_files[0]).name
+                src = f"https://huggingface.co/{repo_id}/resolve/main/{quote(st_files[0], safe='/')}?download=true"
+            elif not st_files:
+                raise HTTPException(status_code=400, detail=f"No .safetensors file found in {repo_id}.")
+            else:
+                raise HTTPException(status_code=400, detail=f"Multiple .safetensors in {repo_id}; paste the specific file URL.")
+
+    return src, suggested_name, headers
+
+
+@app.post("/api/loras/download")
+async def download_lora(req: DownloadLoraRequest):
+    loras_dir = COMFY_DIR / "models" / "loras" / "h3_studio"
+    loras_dir.mkdir(parents=True, exist_ok=True)
+    src, suggested_name, headers = await _resolve_lora_download_url(req.source)
+
+    fname = req.filename or suggested_name or src.split("?")[0].rstrip("/").split("/")[-1]
+    if not fname.endswith(".safetensors"):
+        fname += ".safetensors"
+    dst = loras_dir / fname
+    tmp = loras_dir / f".{fname}.tmp"
+    async with httpx.AsyncClient(follow_redirects=True, timeout=600.0) as client:
+        async with client.stream("GET", src, headers=headers) as resp:
+            resp.raise_for_status()
+            ctype = (resp.headers.get("content-type") or "").lower()
+            if "text/html" in ctype:
+                raise HTTPException(
+                    status_code=400,
+                    detail="URL returned an HTML page instead of a .safetensors binary.",
+                )
+            with tmp.open("wb") as f:
+                async for chunk in resp.aiter_bytes(1024 * 1024):
+                    f.write(chunk)
+    if not _is_valid_safetensors(tmp):
+        tmp.unlink(missing_ok=True)
+        raise HTTPException(
+            status_code=400,
+            detail="Downloaded file is not a valid .safetensors binary (header check failed).",
+        )
+    os.replace(tmp, dst)
+    return {"status": "ok", "lora_name": f"h3_studio/{fname}", "path": str(dst)}
+
+
+if FRONTEND_DIST.is_dir():
+    app.mount("/assets", StaticFiles(directory=str(FRONTEND_DIST / "assets")), name="frontend_assets")
+
+    @app.get("/{full_path:path}")
+    async def serve_spa(full_path: str):
+        target = FRONTEND_DIST / full_path
+        if full_path and target.is_file():
+            return FileResponse(target)
+        return FileResponse(
+            FRONTEND_DIST / "index.html",
+            headers={"Cache-Control": "no-store, max-age=0"},
+        )
