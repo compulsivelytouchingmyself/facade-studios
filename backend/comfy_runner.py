@@ -30,6 +30,13 @@ def h3_frame_count(seconds: float, fps: int = 24) -> int:
     return raw
 
 
+def h3_continuation_frame_count(seconds: float, overlap_frames: int, fps: int = 24) -> int:
+    """Reserve a continuation prefix without stealing time from the requested shot."""
+    content_frames = max(1, round(float(seconds) * fps))
+    minimum_total = content_frames + max(0, int(overlap_frames))
+    return h3_frame_count(minimum_total / float(fps), fps)
+
+
 def resolution_from_mp(megapixels: float, aspect_ratio: str) -> tuple[int, int]:
     """Snap width/height to multiples of 32 for the requested MP and aspect ratio."""
     ratios = {

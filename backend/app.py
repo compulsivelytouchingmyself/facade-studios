@@ -29,6 +29,7 @@ from comfy_runner import (
     comfy_object_info,
     extract_last_frame_ffmpeg,
     extract_tail_clip_ffmpeg,
+    h3_continuation_frame_count,
     h3_frame_count,
     interrupt_comfy,
     resolution_from_mp,
@@ -198,7 +199,6 @@ async def _render_single_shot(project_id: str, shot_id: str) -> Optional[str]:
     save_project(proj)
 
     width, height = resolution_from_mp(shot.megapixels, shot.aspect_ratio)
-    frames = h3_frame_count(shot.duration_sec)
     prompt_text = shot.raw_prompt.strip() or compile_sections_to_prompt(shot.sections)
 
     asset_map = {a.id: a for a in proj.assets}
@@ -230,6 +230,14 @@ async def _render_single_shot(project_id: str, shot_id: str) -> Optional[str]:
                 tail_mp4 = _project_dir(project_id) / "shots" / shot.id / "parent_tail.mp4"
                 extract_tail_clip_ffmpeg(Path(parent_take.video_path), tail_mp4, shot.overlap_frames)
                 cont_rel = stage_file_to_comfy_input(tail_mp4, f"{project_id}/{shot.id}")
+
+    # Continuation output begins with the preserved parent tail. Generate enough
+    # additional frames that trimming that prefix still leaves the full shot time.
+    frames = (
+        h3_continuation_frame_count(shot.duration_sec, shot.overlap_frames)
+        if cont_rel
+        else h3_frame_count(shot.duration_sec)
+    )
 
     audio_loader_type = "VHS_LoadAudioUpload"
     try:
@@ -906,24 +914,83 @@ async def approve_take(project_id: str, shot_id: str, req: ApproveTakeRequest):
     return save_project(proj)
 
 
+def _probe_video_frame_count(path: Path) -> int:
+    """Return the decoded video frame count, preferring ffprobe's counted value."""
+    output = subprocess.check_output(
+        [
+            "ffprobe", "-v", "error", "-count_frames",
+            "-select_streams", "v:0",
+            "-show_entries", "stream=nb_read_frames,nb_frames",
+            "-of", "json", str(path),
+        ],
+        text=True,
+    )
+    streams = json.loads(output).get("streams", [])
+    if streams:
+        for key in ("nb_read_frames", "nb_frames"):
+            value = streams[0].get(key)
+            if value and value != "N/A":
+                return int(value)
+    raise RuntimeError(f"Could not count video frames in {path}")
+
+
+def _normalize_assembly_clip(src: Path, dst: Path, shot: Shot, fps: int = 24) -> None:
+    """Remove a continuation prefix and produce exactly one shot's timeline frames."""
+    total_frames = _probe_video_frame_count(src)
+    overlap = max(0, int(shot.overlap_frames)) if shot.mode == "continue" else 0
+    start_frame = min(overlap, max(0, total_frames - 1))
+    available_frames = max(1, total_frames - start_frame)
+    content_frames = max(1, round(float(shot.duration_sec) * fps))
+    end_frame = start_frame + min(available_frames, content_frames)
+
+    # New renders contain overlap + the full requested content. Older renders
+    # included the overlap inside the requested duration; stretch only those
+    # legacy post-overlap frames so repaired masters keep their promised length.
+    timeline_scale = content_frames / float(min(available_frames, content_frames))
+    video_filter = (
+        f"trim=start_frame={start_frame}:end_frame={end_frame},"
+        f"setpts={timeline_scale:.12f}*(PTS-STARTPTS),fps={fps}"
+    )
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(
+        [
+            "ffmpeg", "-y", "-i", str(src),
+            "-an", "-vf", video_filter,
+            "-frames:v", str(content_frames),
+            "-c:v", "libx264", "-preset", "fast", "-crf", "12",
+            "-pix_fmt", "yuv420p", "-r", str(fps),
+            str(dst),
+        ],
+        check=True,
+        capture_output=True,
+    )
+
+
 @app.post("/api/projects/{project_id}/assemble", response_model=Project)
 def assemble_feature(project_id: str):
     proj = load_project(project_id)
-    approved_clips: list[Path] = []
+    approved_clips: list[tuple[Shot, Path]] = []
     for s in sorted(proj.shots, key=lambda x: x.index):
         if not s.approved_take_id:
             continue
         t = next((tk for tk in s.takes if tk.id == s.approved_take_id), None)
         if t and t.video_path and Path(t.video_path).is_file():
-            approved_clips.append(Path(t.video_path))
+            approved_clips.append((s, Path(t.video_path)))
     if not approved_clips:
         raise HTTPException(status_code=400, detail="No approved takes to assemble.")
 
     out_dir = _project_dir(project_id) / "final"
     out_dir.mkdir(parents=True, exist_ok=True)
+    segment_dir = out_dir / "segments"
+    normalized_clips: list[Path] = []
+    for idx, (shot, clip) in enumerate(approved_clips):
+        normalized = segment_dir / f"{idx:04d}-{shot.id}.mp4"
+        _normalize_assembly_clip(clip, normalized, shot)
+        normalized_clips.append(normalized)
+
     concat_txt = out_dir / "concat.txt"
     concat_txt.write_text(
-        "".join(f"file '{c.as_posix()}'\n" for c in approved_clips),
+        "".join(f"file '{c.as_posix()}'\n" for c in normalized_clips),
         encoding="utf-8",
     )
     video_only = out_dir / "master_video_only.mp4"
