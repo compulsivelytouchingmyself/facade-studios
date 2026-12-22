@@ -1,0 +1,98 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://facade-studios.local/schemas/agent-job-v1.json",
+  "title": "Facade Agent Job",
+  "oneOf": [
+    { "$ref": "#/$defs/normal" },
+    { "$ref": "#/$defs/yolo" }
+  ],
+  "$defs": {
+    "referenceNames": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1 },
+      "description": "Asset IDs or exact role/name labels from `facade references`."
+    },
+    "normal": {
+      "type": "object",
+      "required": ["version", "mode", "project", "shot"],
+      "additionalProperties": false,
+      "properties": {
+        "version": { "const": 1 },
+        "mode": { "const": "normal" },
+        "project": { "type": "string", "minLength": 1 },
+        "takes": { "type": "integer", "minimum": 1, "maximum": 8, "default": 4 },
+        "base_seed": { "type": ["integer", "null"], "minimum": 1 },
+        "shot": {
+          "type": "object",
+          "required": ["prompt"],
+          "properties": {
+            "title": { "type": "string" },
+            "prompt": { "type": "string", "minLength": 1 },
+            "duration_sec": { "type": "number", "minimum": 2, "maximum": 15, "default": 12 },
+            "mode": { "enum": ["cut", "continue"], "default": "cut" },
+            "parent_shot_id": { "type": "string" },
+            "parent_take_id": { "type": "string" },
+            "overlap_frames": { "type": "integer", "default": 39 },
+            "megapixels": { "type": "number", "default": 0.6 },
+            "aspect_ratio": { "type": "string", "default": "16:9 (Widescreen)" },
+            "steps": { "type": "integer", "minimum": 4, "maximum": 20, "default": 8 },
+            "rewrite": { "type": "boolean", "default": true },
+            "use_soundtrack": { "type": "boolean", "default": true },
+            "references": { "$ref": "#/$defs/referenceNames" },
+            "audio_references": { "$ref": "#/$defs/referenceNames" },
+            "lora": { "type": "string" },
+            "lora_strength": { "type": "number", "default": 1.0 },
+            "loras": {
+              "type": "array",
+              "items": {
+                "oneOf": [
+                  { "type": "string" },
+                  {
+                    "type": "object",
+                    "required": ["name"],
+                    "properties": {
+                      "name": { "type": "string" },
+                      "strength": { "type": "number", "default": 1.0 },
+                      "enabled": { "type": "boolean", "default": true }
+                    }
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    "yoloShot": {
+      "type": "object",
+      "required": ["prompt"],
+      "properties": {
+        "title": { "type": "string" },
+        "prompt": { "type": "string", "minLength": 1 },
+        "duration_sec": { "type": "number", "minimum": 2, "maximum": 15 },
+        "lora": { "type": "string" },
+        "lora_strength": { "type": "number", "default": 1.0 },
+        "references": { "$ref": "#/$defs/referenceNames" },
+        "audio_references": { "$ref": "#/$defs/referenceNames" }
+      }
+    },
+    "yolo": {
+      "type": "object",
+      "required": ["version", "mode", "project", "shots"],
+      "additionalProperties": false,
+      "properties": {
+        "version": { "const": 1 },
+        "mode": { "const": "yolo" },
+        "project": { "type": "string", "minLength": 1 },
+        "shots": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/yoloShot" } },
+        "duration_sec": { "type": "number", "minimum": 2, "maximum": 15, "default": 12 },
+        "megapixels": { "type": "number", "default": 0.6 },
+        "aspect_ratio": { "type": "string", "default": "16:9 (Widescreen)" },
+        "steps": { "type": "integer", "minimum": 4, "maximum": 20, "default": 8 },
+        "overlap_frames": { "type": "integer", "default": 39 },
+        "use_soundtrack": { "type": "boolean", "default": true },
+        "auto_assemble": { "type": "boolean", "default": true }
+      }
+    }
+  }
+}

@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "mode": "normal",
+  "project": "proj-REPLACE_ME",
+  "takes": 4,
+  "shot": {
+    "title": "The station platform",
+    "prompt": "At blue hour, Mara waits alone beside the last train. She hears the distant chorus and turns toward camera as the train lights arrive behind her. Slow push-in, intimate realism, no text.",
+    "duration_sec": 12,
+    "mode": "cut",
+    "references": ["Mara character sheet", "Old station platform"],
+    "audio_references": [],
+    "lora": "DreamLens",
+    "lora_strength": 1.0,
+    "use_soundtrack": true,
+    "rewrite": true
+  }
+}

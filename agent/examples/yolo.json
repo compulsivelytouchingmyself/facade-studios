@@ -1,0 +1,23 @@
+{
+  "version": 1,
+  "mode": "yolo",
+  "project": "proj-REPLACE_ME",
+  "megapixels": 0.6,
+  "aspect_ratio": "16:9 (Widescreen)",
+  "steps": 8,
+  "overlap_frames": 39,
+  "use_soundtrack": true,
+  "auto_assemble": true,
+  "shots": [
+    {
+      "title": "Leaving",
+      "prompt": "Mara leaves the station and walks into the rain, tracking beside her as the city wakes.",
+      "references": ["Mara character sheet"]
+    },
+    {
+      "title": "The bridge",
+      "prompt": "She reaches the bridge at sunrise and finally smiles as the camera cranes over the river./////DreamLens",
+      "references": ["Mara character sheet"]
+    }
+  ]
+}

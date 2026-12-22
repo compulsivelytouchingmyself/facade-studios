@@ -105,6 +105,54 @@ curl -fsS http://127.0.0.1:7860/api/health
 
 Logs are written under `/workspace/logs/`.
 
+## Agent workstation
+
+Facade includes a deliberately narrow local workstation for persistent Linux agents such as Muse, Codex, or another automation environment. The workstation stays on the agent's machine; the GB10 remains the render server. Every operation travels through the configured SSH connection to Facade's loopback API. The tool does not expose a general remote shell or ComfyUI workflow controls.
+
+Install it in the agent's environment:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/compulsivelytouchingmyself/facade-studios/main/agent/install.sh | bash
+export PATH="$HOME/.local/bin:$PATH"
+```
+
+Connect one or more Facade deployments using the complete provider command:
+
+```bash
+facade connect spark-a --ssh 'ssh -p 12345 root@203.0.113.10 -L 8080:localhost:8080'
+facade connect spark-b --ssh 'ssh -p 23456 root@203.0.113.11 -L 8080:localhost:8080'
+facade use spark-a
+facade refresh
+```
+
+Provider-added forwarding flags are removed by the workstation. It reaches remote `127.0.0.1:7860` through authenticated SSH directly. Reconnecting an existing profile name hot-swaps its SSH command, so a recycled Vast instance requires no reinstall:
+
+```bash
+facade connect spark-a --activate --ssh 'ssh -p 34567 root@203.0.113.12 -L 8080:localhost:8080'
+facade refresh
+```
+
+The principal production commands are:
+
+```bash
+facade guide
+facade schema --example normal
+facade schema --example yolo
+facade projects
+facade references PROJECT_ID
+facade loras
+facade submit job.json
+facade watch --project PROJECT_ID
+facade outputs --project PROJECT_ID
+facade fetch --project PROJECT_ID --shot SHOT_ID --take TAKE_ID
+facade fetch --project PROJECT_ID --shot SHOT_ID --take TAKE_ID --last-frame
+facade fetch-audio --project PROJECT_ID --shot SHOT_ID
+facade approve --project PROJECT_ID --shot SHOT_ID --take TAKE_ID --advance continue
+facade assemble --project PROJECT_ID
+```
+
+Soundtracks and reference audio have separate upload commands and separate semantics. `facade guide` is the agent operating contract: it tells the agent to be inventive about the film while staying inside the supported control surface. JSON jobs are described by `agent/job.schema.json`; normal and YOLO examples ship with the workstation.
+
 ## Hugging Face backups
 
 In Facade's settings, enter the bucket as:

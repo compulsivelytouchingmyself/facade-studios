@@ -534,6 +534,48 @@ PROJECTS_DIR.mkdir(parents=True, exist_ok=True)
 app.mount("/media/projects", StaticFiles(directory=str(PROJECTS_DIR)), name="media_projects")
 
 
+@app.get("/api/agent/v1/capabilities")
+def agent_capabilities():
+    """Stable negotiation surface for the separately installed agent workstation."""
+    return {
+        "protocol": "facade-agent",
+        "protocol_version": 1,
+        "minimum_client_version": "0.1.0",
+        "transport": "localhost HTTP over an authenticated SSH connection",
+        "features": {
+            "named_connection_profiles": True,
+            "projects": True,
+            "project_wide_prompt": True,
+            "soundtrack_upload": True,
+            "reference_uploads": ["picture", "audio", "video"],
+            "normal_multi_take": True,
+            "yolo_continuous_chain": True,
+            "yolo_inline_lora_separator": "/////",
+            "prompt_rewrite": True,
+            "lora_catalog": True,
+            "lora_mandatory_keywords": True,
+            "take_review_and_download": True,
+            "take_approval": True,
+            "continuation": True,
+            "assembly": True,
+        },
+        "limits": {
+            "takes_per_normal_render": {"minimum": 1, "maximum": 8},
+            "shot_duration_seconds": {"minimum": 2, "maximum": 15},
+            "expected_generation_minutes_per_take": {"minimum": 10, "maximum": 20},
+        },
+        "safety_boundary": {
+            "client_may_control": [
+                "projects", "references", "soundtracks", "prompts", "loras",
+                "render queues", "takes", "approvals", "continuations", "assembly",
+            ],
+            "client_may_not_control": [
+                "ComfyUI nodes", "workflow JSON", "model files", "server processes", "remote shell",
+            ],
+        },
+    }
+
+
 @app.get("/api/system/status")
 async def system_status():
     comfy = await comfy_health()
