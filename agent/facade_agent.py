@@ -874,8 +874,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("loras", help="List LoRA common names, filenames, and mandatory keywords")
     p.set_defaults(func=command_loras)
-    p = sub.add_parser("import-lora", help="Ask the remote instance to download and catalog a LoRA")
-    p.add_argument("--source", required=True)
+    p = sub.add_parser("import-lora", help="Download and catalog a Hugging Face or CivitAI LoRA on the remote instance")
+    p.add_argument("--source", required=True, help="CivitAI model/version/download URL or Hugging Face URL")
     p.add_argument("--common-name", required=True)
     p.add_argument("--keywords", default="")
     p.add_argument("--filename")

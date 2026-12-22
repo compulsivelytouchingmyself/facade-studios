@@ -141,6 +141,7 @@ facade schema --example yolo
 facade projects
 facade references PROJECT_ID
 facade loras
+facade import-lora --source 'https://civitai.com/models/123/example?modelVersionId=456' --common-name DreamLens --keywords 'dreamlens, cinematic motion'
 facade submit job.json
 facade watch --project PROJECT_ID
 facade outputs --project PROJECT_ID
@@ -152,6 +153,8 @@ facade assemble --project PROJECT_ID
 ```
 
 Soundtracks and reference audio have separate upload commands and separate semantics. `facade guide` is the agent operating contract: it tells the agent to be inventive about the film while staying inside the supported control surface. JSON jobs are described by `agent/job.schema.json`; normal and YOLO examples ship with the workstation.
+
+The Studio and agent client both import LoRAs directly from CivitAI model pages, version links, and `/api/download/models/...` links. Vast-injected `CIVITAI_TOKEN`, `CIVITAI_API_TOKEN`, and `CIVITAI_API_KEY` are recognized automatically; credentials never pass through the browser or agent request. Public downloads need no key. Hugging Face repo/file URLs and ordinary direct `.safetensors` URLs remain supported.
 
 ## Hugging Face backups
 

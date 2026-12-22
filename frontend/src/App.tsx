@@ -54,6 +54,7 @@ export default function App() {
   const [loraUrl, setLoraUrl] = useState('');
   const [loraCommonName, setLoraCommonName] = useState('');
   const [loraMandatoryKeywords, setLoraMandatoryKeywords] = useState('');
+  const [loraImportStatus, setLoraImportStatus] = useState('');
   const [downloadingLora, setDownloadingLora] = useState(false);
   const [selectedLoraToAdd, setSelectedLoraToAdd] = useState('');
   const [gpuHistory, setGpuHistory] = useState<number[]>([]);
@@ -402,11 +403,17 @@ export default function App() {
       return;
     }
     setDownloadingLora(true);
+    setLoraImportStatus('');
     try {
-      const res = await api.downloadLora(loraUrl.trim(), loraCommonName.trim(), loraMandatoryKeywords.trim());
+      const res = await api.downloadLora(
+        loraUrl.trim(),
+        loraCommonName.trim(),
+        loraMandatoryKeywords.trim(),
+      );
       setLoraUrl('');
       setLoraCommonName('');
       setLoraMandatoryKeywords('');
+      setLoraImportStatus(`Imported ${res.display_name || res.common_name} as ${res.common_name}.`);
       if (attachToActiveShot && activeShot && res.lora_name) {
         const exists = activeShot.loras.some((l) => l.name === res.lora_name);
         if (!exists) {
@@ -1344,12 +1351,15 @@ export default function App() {
 
             <div className="space-y-2 border-t border-zinc-800 pt-3">
               <div className="text-xs font-semibold uppercase tracking-wider text-zinc-400 flex items-center gap-1.5">
-                <Layers className="w-3.5 h-3.5 text-sky-400" /> H3 LoRAs (.safetensors URL)
+                <Layers className="w-3.5 h-3.5 text-sky-400" /> Import H3 LoRA
               </div>
+              <p className="text-[11px] leading-4 text-zinc-500">
+                Paste a CivitAI model page, version/download link, Hugging Face repo, or direct .safetensors URL. Your Vast CivitAI token is used automatically.
+              </p>
               <div className="flex gap-1">
                 <input
                   className="flex-1 bg-zinc-950 border border-zinc-800 rounded px-2 py-1 text-xs"
-                  placeholder="https://.../style.safetensors"
+                  placeholder="https://civitai.com/models/... or https://huggingface.co/..."
                   value={loraUrl}
                   onChange={(e) => setLoraUrl(e.target.value)}
                 />
@@ -1377,9 +1387,10 @@ export default function App() {
                   disabled={downloadingLora || !loraUrl.trim() || !loraCommonName.trim()}
                   className="px-2.5 py-1 rounded bg-sky-600 hover:bg-sky-500 text-xs font-medium"
                 >
-                  {downloadingLora ? '…' : 'Save'}
+                  {downloadingLora ? 'Downloading…' : 'Download + Attach'}
                 </button>
               </div>
+              {loraImportStatus && <p className="text-[11px] text-emerald-400">{loraImportStatus}</p>}
               <div className="text-[11px] text-zinc-400 space-y-1 max-h-32 overflow-y-auto">
                 {(status?.lora_catalog || []).map((entry) => (
                   <button

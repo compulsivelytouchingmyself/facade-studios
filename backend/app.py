@@ -554,6 +554,7 @@ def agent_capabilities():
             "prompt_rewrite": True,
             "lora_catalog": True,
             "lora_mandatory_keywords": True,
+            "civitai_lora_import": True,
             "take_review_and_download": True,
             "take_approval": True,
             "continuation": True,
@@ -1114,56 +1115,125 @@ def _is_valid_safetensors(path: Path) -> bool:
     """Verify a file has a valid Safetensors binary header (not an HTML error/blob page)."""
     try:
         with path.open("rb") as f:
-            raw = f.read(16)
-        if len(raw) < 10:
+            raw_length = f.read(8)
+            if len(raw_length) != 8:
+                return False
+            hdr_len = int.from_bytes(raw_length, "little")
+            if not 2 <= hdr_len <= 64 * 1024 * 1024:
+                return False
+            header = f.read(hdr_len)
+        if len(header) != hdr_len:
             return False
-        hdr_len = int.from_bytes(raw[:8], "little")
-        return 2 <= hdr_len <= 64 * 1024 * 1024 and raw[8:9] == b"{"
+        payload = json.loads(header.decode("utf-8"))
+        return isinstance(payload, dict)
     except Exception:
         return False
 
 
-async def _resolve_lora_download_url(source: str) -> tuple[str, str, dict[str, str]]:
-    """Resolve CivitAI model-page URLs and HF /blob/ or repo URLs into a direct .safetensors download."""
-    from urllib.parse import parse_qsl, quote, unquote, urlparse
+def _safe_lora_filename(value: str, fallback: str = "imported-lora.safetensors") -> str:
+    """Return one safe, readable filename under the managed LoRA directory."""
+    import re
+
+    name = Path(value or fallback).name
+    name = re.sub(r"\.safetensors?$", "", name, flags=re.I)
+    name = re.sub(r"[^A-Za-z0-9._-]+", "-", name).strip(".-_") or "imported-lora"
+    return f"{name[:160]}.safetensors"
+
+
+def _url_with_token(source: str, token: str) -> str:
+    from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
+
+    if not token:
+        return source
+    parsed = urlparse(source)
+    query = parse_qsl(parsed.query, keep_blank_values=True)
+    if not any(key.casefold() == "token" for key, _ in query):
+        query.append(("token", token))
+    return urlunparse(parsed._replace(query=urlencode(query)))
+
+
+async def _resolve_lora_download_urls(
+    source: str,
+) -> tuple[list[str], str, dict[str, str], str, str]:
+    """Resolve a CivitAI/HF source into ordered download candidates and useful display metadata."""
+    from urllib.parse import parse_qsl, quote, unquote, urlparse, urlunparse
 
     src = source.strip()
     parsed = urlparse(src)
     host = (parsed.hostname or "").lower()
     headers: dict[str, str] = {}
     suggested_name = ""
+    display_name = ""
+    source_kind = "url"
 
     civitai_hosts = {"civitai.com", "www.civitai.com", "civitai.red", "www.civitai.red", "civitai.green", "civitai.work"}
     if host in civitai_hosts:
+        if parsed.scheme != "https":
+            raise HTTPException(status_code=400, detail="Use an HTTPS CivitAI URL.")
+        source_kind = "civitai"
         token = os.environ.get("CIVITAI_TOKEN") or os.environ.get("CIVITAI_API_TOKEN") or os.environ.get("CIVITAI_API_KEY") or ""
         if token:
             headers["Authorization"] = f"Bearer {token}"
         import re
         download_match = re.search(r"/api/download/models/(\d+)", parsed.path, flags=re.I)
         page_match = re.search(r"/models/(\d+)", parsed.path, flags=re.I)
-        if not download_match and page_match:
-            api_base = f"https://{host}/api/v1"
-            query = dict(parse_qsl(parsed.query, keep_blank_values=True))
-            version_id = query.get("modelVersionId")
-            async with httpx.AsyncClient(timeout=20.0, follow_redirects=True) as client:
-                if not version_id:
+        if not download_match and not page_match:
+            raise HTTPException(status_code=400, detail="Use a CivitAI model page, version link, or direct download URL.")
+        api_base = f"https://{host}/api/v1"
+        query = dict(parse_qsl(parsed.query, keep_blank_values=True))
+        version_id = download_match.group(1) if download_match else query.get("modelVersionId", "")
+        version_payload: dict = {}
+        async with httpx.AsyncClient(timeout=30.0, follow_redirects=True) as client:
+            if not version_id and page_match:
+                try:
                     r = await client.get(f"{api_base}/models/{page_match.group(1)}", headers=headers)
                     r.raise_for_status()
                     versions = r.json().get("modelVersions") or []
                     if not versions:
                         raise HTTPException(status_code=400, detail="CivitAI returned no versions for that model page.")
                     version_id = str(versions[0].get("id") or "")
+                except httpx.HTTPError as exc:
+                    raise HTTPException(status_code=502, detail=f"CivitAI model lookup failed: {exc}") from exc
+            if not version_id:
+                raise HTTPException(status_code=400, detail="Could not identify a CivitAI model version from that URL.")
+            try:
                 vr = await client.get(f"{api_base}/model-versions/{version_id}", headers=headers)
                 vr.raise_for_status()
-                files = [f for f in (vr.json().get("files") or []) if str(f.get("name") or "").lower().endswith(".safetensors")]
-                if not files:
-                    raise HTTPException(status_code=400, detail="That CivitAI version has no .safetensors file.")
-                chosen = next((f for f in files if f.get("primary")), files[0])
-                suggested_name = str(chosen.get("name") or "")
-                src = f"https://{host}/api/download/models/{version_id}?fileId={chosen['id']}"
-        return src, suggested_name, headers
+                version_payload = vr.json()
+            except httpx.HTTPError as exc:
+                if not download_match:
+                    raise HTTPException(status_code=502, detail=f"CivitAI version lookup failed: {exc}") from exc
+
+        files = [f for f in (version_payload.get("files") or []) if str(f.get("name") or "").lower().endswith(".safetensors")]
+        requested_file_id = query.get("fileId", "")
+        chosen = next((f for f in files if str(f.get("id") or "") == requested_file_id), None)
+        chosen = chosen or next((f for f in files if f.get("primary")), None) or (files[0] if files else None)
+        if not download_match:
+            if not chosen:
+                raise HTTPException(status_code=400, detail="That CivitAI version has no .safetensors file.")
+            if not chosen.get("id"):
+                raise HTTPException(status_code=400, detail="CivitAI did not provide a safetensors file id.")
+            src = f"https://{host}/api/download/models/{version_id}?fileId={chosen['id']}"
+        suggested_name = str((chosen or {}).get("name") or f"civitai-lora--{version_id}.safetensors")
+        model_name = str((version_payload.get("model") or {}).get("name") or "").strip()
+        version_name = str(version_payload.get("name") or "").strip()
+        display_name = " - ".join(part for part in (model_name, version_name) if part) or f"CivitAI LoRA {version_id}"
+
+        primary = _url_with_token(src, token)
+        candidates = [primary]
+        # A civitai.red direct URL can be a distinct signed source and must stay exact.
+        if host not in {"civitai.red", "www.civitai.red"}:
+            for mirror in ("civitai.com", "civitai.green", "civitai.work"):
+                if mirror == host.removeprefix("www."):
+                    continue
+                mirror_url = urlunparse(urlparse(src)._replace(netloc=mirror))
+                candidate = _url_with_token(mirror_url, token)
+                if candidate not in candidates:
+                    candidates.append(candidate)
+        return candidates, suggested_name, headers, source_kind, display_name
 
     if host in {"huggingface.co", "www.huggingface.co"}:
+        source_kind = "huggingface"
         token = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN") or ""
         if token:
             headers["Authorization"] = f"Bearer {token}"
@@ -1186,7 +1256,7 @@ async def _resolve_lora_download_url(source: str) -> tuple[str, str, dict[str, s
             else:
                 raise HTTPException(status_code=400, detail=f"Multiple .safetensors in {repo_id}; paste the specific file URL.")
 
-    return src, suggested_name, headers
+    return [src], suggested_name, headers, source_kind, display_name or suggested_name
 
 
 @app.post("/api/loras/download")
@@ -1197,11 +1267,10 @@ async def download_lora(req: DownloadLoraRequest):
         common_name = validate_common_name(req.common_name)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    src, suggested_name, headers = await _resolve_lora_download_url(req.source)
+    candidates, suggested_name, headers, source_kind, display_name = await _resolve_lora_download_urls(req.source)
 
-    fname = req.filename or suggested_name or src.split("?")[0].rstrip("/").split("/")[-1]
-    if not fname.endswith(".safetensors"):
-        fname += ".safetensors"
+    fallback_name = candidates[0].split("?")[0].rstrip("/").split("/")[-1]
+    fname = _safe_lora_filename(req.filename or suggested_name or fallback_name)
     lora_name = f"h3_studio/{fname}"
     existing_name = resolve_common_name(_catalog_entries(), common_name)
     if existing_name and existing_name.filename.casefold() != lora_name.casefold():
@@ -1211,32 +1280,40 @@ async def download_lora(req: DownloadLoraRequest):
         )
     dst = loras_dir / fname
     tmp = loras_dir / f".{fname}.tmp"
-    async with httpx.AsyncClient(follow_redirects=True, timeout=600.0) as client:
-        async with client.stream("GET", src, headers=headers) as resp:
-            resp.raise_for_status()
-            ctype = (resp.headers.get("content-type") or "").lower()
-            if "text/html" in ctype:
-                raise HTTPException(
-                    status_code=400,
-                    detail="URL returned an HTML page instead of a .safetensors binary.",
-                )
-            with tmp.open("wb") as f:
-                async for chunk in resp.aiter_bytes(1024 * 1024):
-                    f.write(chunk)
-    if not _is_valid_safetensors(tmp):
-        tmp.unlink(missing_ok=True)
-        raise HTTPException(
-            status_code=400,
-            detail="Downloaded file is not a valid .safetensors binary (header check failed).",
-        )
-    os.replace(tmp, dst)
+    already_present = dst.is_file() and _is_valid_safetensors(dst)
+    if not already_present:
+        last_error = "download failed"
+        for src in candidates:
+            tmp.unlink(missing_ok=True)
+            try:
+                async with httpx.AsyncClient(follow_redirects=True, timeout=httpx.Timeout(600.0, connect=30.0)) as client:
+                    async with client.stream("GET", src, headers={**headers, "User-Agent": "Facade-Studios-LoRA/1.0"}) as resp:
+                        resp.raise_for_status()
+                        ctype = (resp.headers.get("content-type") or "").lower()
+                        if "text/html" in ctype:
+                            raise ValueError("CivitAI returned a web page instead of weights")
+                        with tmp.open("wb") as f:
+                            async for chunk in resp.aiter_bytes(4 * 1024 * 1024):
+                                f.write(chunk)
+                if not _is_valid_safetensors(tmp):
+                    raise ValueError("the completed file is not a valid safetensors tensor")
+                os.replace(tmp, dst)
+                last_error = ""
+                break
+            except (httpx.HTTPError, OSError, ValueError) as exc:
+                last_error = str(exc)
+            finally:
+                tmp.unlink(missing_ok=True)
+        if last_error:
+            raise HTTPException(status_code=502, detail=f"LoRA download failed: {last_error}")
     try:
         upsert_catalog_entry(
             LORA_CATALOG_PATH,
             CatalogEntry(common_name, lora_name, req.mandatory_keywords),
         )
     except ValueError as exc:
-        dst.unlink(missing_ok=True)
+        if not already_present:
+            dst.unlink(missing_ok=True)
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {
         "status": "ok",
@@ -1245,6 +1322,9 @@ async def download_lora(req: DownloadLoraRequest):
         "mandatory_keywords": req.mandatory_keywords,
         "catalog_path": str(LORA_CATALOG_PATH),
         "path": str(dst),
+        "source_kind": source_kind,
+        "display_name": display_name or common_name,
+        "already_present": already_present,
     }
 
 

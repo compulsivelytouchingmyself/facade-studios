@@ -148,7 +148,7 @@ export const api = {
     jsonFetch<Project>(`/api/projects/${projectId}/assemble`, { method: 'POST' }),
 
   downloadLora: (source: string, commonName: string, mandatoryKeywords: string, filename?: string) =>
-    jsonFetch<{ status: string; lora_name: string; common_name: string; mandatory_keywords: string }>('/api/loras/download', {
+    jsonFetch<{ status: string; lora_name: string; common_name: string; mandatory_keywords: string; source_kind: string; display_name: string }>('/api/loras/download', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({

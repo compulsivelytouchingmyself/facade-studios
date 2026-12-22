@@ -23,6 +23,8 @@ facade loras
 
 `doctor` must report H3 online before you submit work. `loras` is the source of truth for common names and mandatory keywords. Facade inserts mandatory keywords before its prompt rewrite.
 
+To add a LoRA, use `import-lora`; never download it through an interactive remote shell. The source may be a CivitAI model page, CivitAI version/direct-download link, Hugging Face repo/file URL, or direct `.safetensors` URL. The remote backend automatically uses its Vast-injected CivitAI environment token. Give every import a space-free `--common-name` and its real trigger words in `--keywords`, then run `loras` again before assigning it to a shot.
+
 ## Media roles
 
 - A **soundtrack** is project timeline audio. Upload it with `upload-soundtrack`. A shot opts into its matching timeline slice with `use_soundtrack: true`.
