@@ -1,0 +1,73 @@
+"""Hydrate the persistent Facade model volume from canonical Hub repositories."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+from huggingface_hub import hf_hub_download
+
+
+WORKSPACE = Path(os.environ.get("FACADE_WORKSPACE", "/workspace/facade"))
+MODELS = WORKSPACE / "models"
+REWRITER = WORKSPACE / "rewriter-models"
+
+MODEL_FILES = [
+    (
+        "OliviaRossi/Minimax-H3-Sulphur3-10Erosmax-SingularityV2-TriPrism-TurboFusion",
+        "Sulphur3_10ErosMax_SingularityV2_TriPRISM_TurboFusion_realism_int8_convrot.safetensors",
+        MODELS / "diffusion_models",
+    ),
+    (
+        "Comfy-Org/MiniMax-H3",
+        "text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
+        MODELS / "text_encoders",
+    ),
+    (
+        "Kijai/MiniMax-H3-experimental",
+        "minimax_h3_video_vae_int8_convrot.safetensors",
+        MODELS / "vae",
+    ),
+    (
+        "Comfy-Org/MiniMax-H3",
+        "vae/minimax_h3_audio_vae_fp32.safetensors",
+        MODELS / "vae",
+    ),
+    (
+        "LBH-123-AI/Minimax_h3_latent_Upscaler",
+        "minimax_h3_latent_upscaler_2d_conv_v1/minimax_h3_latent_upscaler_2d_conv_v1_fp16.safetensors",
+        MODELS / "latent_upscale_models",
+    ),
+]
+
+REWRITER_FILES = [
+    "MiniMax-H3-Prompt-Rewriter-Qwen3.8-27B-Ref2VA-Q5_K_M.gguf",
+    "mmproj-MiniMax-H3-Prompt-Rewriter-Qwen3.8-27B-Ref2VA-F16.gguf",
+]
+
+
+def link_download(repo: str, filename: str, target_dir: Path) -> None:
+    target_dir.mkdir(parents=True, exist_ok=True)
+    destination = target_dir / Path(filename).name
+    if destination.exists() and destination.stat().st_size > 1024 * 1024:
+        print(f"[facade] cached: {destination}", flush=True)
+        return
+    downloaded = Path(hf_hub_download(repo_id=repo, filename=filename))
+    destination.unlink(missing_ok=True)
+    destination.symlink_to(downloaded)
+    print(f"[facade] ready: {destination}", flush=True)
+
+
+def main() -> None:
+    for repo, filename, target_dir in MODEL_FILES:
+        link_download(repo, filename, target_dir)
+    for filename in REWRITER_FILES:
+        link_download(
+            "pytraveler/MiniMax-H3-Prompt-Rewriter-Qwen3.8-27B-Ref2VA-GGUF",
+            filename,
+            REWRITER,
+        )
+
+
+if __name__ == "__main__":
+    main()

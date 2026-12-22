@@ -1,0 +1,10 @@
+.git
+.github
+frontend/node_modules
+frontend/dist
+**/__pycache__
+**/*.pyc
+tests
+*.mp4
+*.safetensors
+*.gguf

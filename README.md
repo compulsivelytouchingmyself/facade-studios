@@ -69,6 +69,31 @@ The installer packages only the application source and sends it over SSH. On the
 
 Large assets are cached under `/workspace`, so rerunning the installer reuses completed downloads. Application projects and renders live under `/workspace/h3_studio_data` unless `H3_DATA_ROOT` is changed.
 
+## GB10 container image
+
+Facade Studios also publishes an ARM64 image for NVIDIA GB10 / DGX Spark-class hosts:
+
+```text
+cr.hf.co/quantumbraid/facade-studios-gb10:latest
+```
+
+The image contains the Studio backend and compiled frontend, pinned ComfyUI and H3 custom nodes, the CUDA 13 ARM64 llama.cpp server, and the GB10 PyTorch/CUDA runtime. Model weights and projects live in a persistent `/workspace` volume. On first launch, the container downloads the exact H3 stack into that volume; subsequent launches reuse it.
+
+```bash
+export HF_TOKEN=hf_your_read_token
+docker run --rm -it \
+  --gpus all \
+  --ipc=host \
+  -p 7860:7860 \
+  -e HF_TOKEN \
+  -v facade-workspace:/workspace \
+  cr.hf.co/quantumbraid/facade-studios-gb10:latest
+```
+
+Then open `http://127.0.0.1:7860`. The first start is a model-hydration run; progress is printed in the container log. You can also copy `container/compose.yaml` and run `docker compose up -d`.
+
+The image intentionally does not bake model weights, personal LoRAs, projects, credentials, or renders into public layers. The persistent volume holds all of those runtime assets. Set `FACADE_SKIP_MODEL_DOWNLOAD=1` only when the volume is already populated with the expected model layout.
+
 ## Manual service checks
 
 On the cloud instance:

@@ -1,0 +1,74 @@
+# syntax=docker/dockerfile:1.7
+
+FROM node:20-bookworm-slim AS frontend
+WORKDIR /src/frontend
+COPY frontend/package*.json ./
+RUN npm ci --no-audit --no-fund
+COPY frontend/ ./
+RUN npm run build
+
+FROM nvcr.io/nvidia/pytorch:25.11-py3
+
+ARG COMFYUI_REV=1d52500c4fc7e10521c0dca67363dacf8f90a913
+ARG VHS_REV=079c7abc852394afeec2f516696b13372e23fb35
+ARG KJNODES_REV=01cec8f4519e35fdbd4f3e40c8e72bcf3fe692db
+ARG H3_EDITOR_REV=a246178a8722cc61ae0d948d9ebe72a32d2005ce
+ARG H3_MOD_REV=54f93eb6569fe35c9303e9bceb1c8b66c5722bbf
+ARG H3_AUDIO_REV=6e71cd62cdf9f83c4617049ad8140d123de0314b
+ARG H3_PROMPT_BUILDER_REV=22e719fe89336c628383363182a4da3cb58d4f9b
+ARG RGTHREE_REV=274be266c91a00b99123230ba6b7cba210e48fd5
+ARG LLAMA_RELEASE=b13572
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PYTHONUNBUFFERED=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    FACADE_WORKSPACE=/workspace/facade \
+    HF_HOME=/workspace/facade/hf-cache \
+    H3_COMFY_DIR=/opt/ComfyUI \
+    H3_DATA_ROOT=/workspace/facade/data \
+    H3_COMFY_URL=http://127.0.0.1:8188 \
+    H3_LLM_BASE_URL=http://127.0.0.1:8001/v1 \
+    H3_LLM_MODEL=h3-ref2va-rewriter
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      ca-certificates curl ffmpeg git libgl1 libglib2.0-0 libgomp1 \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /opt/facade-studios
+COPY backend/ ./backend/
+RUN python -m pip install --no-cache-dir -r backend/requirements.txt comfy-kitchen
+
+RUN set -eux; \
+    fetch_repo() { url="$1"; rev="$2"; dst="$3"; mkdir -p "$dst"; git -C "$dst" init; git -C "$dst" remote add origin "$url"; git -C "$dst" fetch --depth 1 origin "$rev"; git -C "$dst" checkout --detach FETCH_HEAD; }; \
+    fetch_repo https://github.com/comfyanonymous/ComfyUI.git "$COMFYUI_REV" /opt/ComfyUI; \
+    mkdir -p /opt/ComfyUI/custom_nodes; \
+    fetch_repo https://github.com/Kosinkadink/ComfyUI-VideoHelperSuite.git "$VHS_REV" /opt/ComfyUI/custom_nodes/ComfyUI-VideoHelperSuite; \
+    fetch_repo https://github.com/kijai/ComfyUI-KJNodes.git "$KJNODES_REV" /opt/ComfyUI/custom_nodes/ComfyUI-KJNodes; \
+    fetch_repo https://github.com/igorls/comfyui-h3-editor.git "$H3_EDITOR_REV" /opt/ComfyUI/custom_nodes/comfyui-h3-editor; \
+    fetch_repo https://github.com/Luisacaotica/ComfyUI-MiniMaxH3Mod.git "$H3_MOD_REV" /opt/ComfyUI/custom_nodes/ComfyUI-MiniMaxH3Mod; \
+    fetch_repo https://github.com/T8mars/comfyui-minimax-h3-audio-T8.git "$H3_AUDIO_REV" /opt/ComfyUI/custom_nodes/comfyui-minimax-h3-audio-T8; \
+    fetch_repo https://github.com/Adudeguyman/ComfyUI-Fantastic-MiniMaxH3-PromptBuilder.git "$H3_PROMPT_BUILDER_REV" /opt/ComfyUI/custom_nodes/ComfyUI-Fantastic-MiniMaxH3-PromptBuilder; \
+    fetch_repo https://github.com/rgthree/rgthree-comfy.git "$RGTHREE_REV" /opt/ComfyUI/custom_nodes/rgthree-comfy; \
+    python -m pip install --no-cache-dir -r /opt/ComfyUI/requirements.txt; \
+    for req in /opt/ComfyUI/custom_nodes/*/requirements.txt; do [ ! -f "$req" ] || python -m pip install --no-cache-dir -r "$req"; done; \
+    find /opt/ComfyUI /opt/ComfyUI/custom_nodes -type d -name .git -prune -exec rm -rf {} +
+
+RUN set -eux; \
+    mkdir -p /opt/h3-rewriter; \
+    curl -fL --retry 5 --retry-delay 3 \
+      "https://github.com/ggml-org/llama.cpp/releases/download/${LLAMA_RELEASE}/llama-${LLAMA_RELEASE}-bin-ubuntu-cuda-13.5-arm64.tar.gz" \
+      -o /tmp/llama.tar.gz; \
+    tar -xzf /tmp/llama.tar.gz -C /tmp; \
+    cp -a "/tmp/llama-${LLAMA_RELEASE}/." /opt/h3-rewriter/; \
+    rm -rf /tmp/llama.tar.gz "/tmp/llama-${LLAMA_RELEASE}"
+
+COPY --from=frontend /src/frontend/dist/ ./frontend/dist/
+COPY container/ ./container/
+RUN chmod +x container/entrypoint.sh
+
+VOLUME ["/workspace"]
+EXPOSE 7860
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20m --retries=5 \
+  CMD curl -fsS http://127.0.0.1:7860/api/system/status >/dev/null || exit 1
+
+ENTRYPOINT ["/opt/facade-studios/container/entrypoint.sh"]

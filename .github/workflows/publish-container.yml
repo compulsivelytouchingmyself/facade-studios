@@ -1,0 +1,41 @@
+name: Publish GB10 Container
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  publish-arm64:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ggml-org/free-disk-space@v1.3.1
+        with:
+          tool-cache: false
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: true
+          docker-images: true
+          swap-storage: true
+      - uses: docker/setup-docker-action@v5
+        with:
+          daemon-config: '{"features":{"containerd-snapshotter":true}}'
+      - name: Install Hugging Face Containers
+        run: |
+          curl -LsSf https://hf.co/cli/install.sh | bash
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/bin/hf" extensions install hf-containers
+      - name: Build and publish ARM64 image
+        env:
+          HF_OIDC_RESOURCE: containers/Quantumbraid/facade-studios-gb10
+        run: |
+          hf containers build \
+            -t cr.hf.co/quantumbraid/facade-studios-gb10:${GITHUB_SHA::12} \
+            -t cr.hf.co/quantumbraid/facade-studios-gb10:latest \
+            -f container/Dockerfile.gb10 \
+            --platform linux/arm64 \
+            .

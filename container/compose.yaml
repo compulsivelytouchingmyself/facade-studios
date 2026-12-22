@@ -1,0 +1,15 @@
+services:
+  facade-studios:
+    image: cr.hf.co/quantumbraid/facade-studios-gb10:latest
+    restart: unless-stopped
+    gpus: all
+    ipc: host
+    ports:
+      - "7860:7860"
+    environment:
+      HF_TOKEN: ${HF_TOKEN:-}
+    volumes:
+      - facade-workspace:/workspace
+
+volumes:
+  facade-workspace:
