@@ -9,6 +9,22 @@ REWRITER_MODELS="$FACADE_WORKSPACE/rewriter-models"
 
 mkdir -p "$FACADE_WORKSPACE" "$DATA_ROOT" "$MODEL_ROOT/loras/h3_studio" "$FACADE_WORKSPACE/logs"
 
+# These are Python/extension source directories despite their names. Keep this
+# guard close to PID 1 so a malformed image fails visibly instead of serving a
+# healthy-looking React shell with H3 permanently offline.
+required_comfy_sources=(
+  "$COMFY_DIR/comfy/ldm/models/autoencoder.py"
+  "$COMFY_DIR/comfy_api/input/__init__.py"
+  "$COMFY_DIR/custom_nodes/comfyui-minimax-h3-audio-T8/h3_t8/moback_vendor/moback_core/models/transformer.py"
+  "$COMFY_DIR/custom_nodes/rgthree-comfy/web/models/models_info_page.js"
+)
+for source_file in "${required_comfy_sources[@]}"; do
+  if [[ ! -f "$source_file" ]]; then
+    echo "[facade] FATAL: container image is missing ComfyUI source: $source_file" >&2
+    exit 1
+  fi
+done
+
 if [[ "${FACADE_SKIP_MODEL_DOWNLOAD:-0}" != "1" ]]; then
   echo "[facade] Hydrating GB10 model volume. Existing files are reused."
   python /opt/facade-studios/container/hydrate_models.py
@@ -41,6 +57,44 @@ LLAMA_PID=$!
 python "$COMFY_DIR/main.py" --listen 127.0.0.1 --port 8188 --highvram --disable-auto-launch \
   >"$FACADE_WORKSPACE/logs/comfyui.log" 2>&1 &
 COMFY_PID=$!
+
+echo "[facade] Waiting for ComfyUI/H3 on 127.0.0.1:8188 ..."
+comfy_ready=0
+for _ in $(seq 1 180); do
+  if ! kill -0 "$COMFY_PID" 2>/dev/null; then
+    echo "[facade] FATAL: ComfyUI exited during startup." >&2
+    tail -200 "$FACADE_WORKSPACE/logs/comfyui.log" >&2 || true
+    exit 1
+  fi
+  if python - 2>/dev/null <<'PY'
+import json
+import urllib.request
+
+required = {
+    "MiniMaxH3SigmaShift",
+    "MiniMaxH3ReferenceToVideo",
+    "EmptyMiniMaxH3LatentAV",
+    "MiniMaxH3AddGuide",
+}
+with urllib.request.urlopen("http://127.0.0.1:8188/system_stats", timeout=2) as response:
+    json.load(response)
+for node in required:
+    with urllib.request.urlopen(f"http://127.0.0.1:8188/object_info/{node}", timeout=2) as response:
+        if node not in json.load(response):
+            raise RuntimeError(f"H3 node was not registered: {node}")
+PY
+  then
+    comfy_ready=1
+    break
+  fi
+  sleep 1
+done
+if [[ "$comfy_ready" != "1" ]]; then
+  echo "[facade] FATAL: ComfyUI/H3 did not become ready within 180 seconds." >&2
+  tail -200 "$FACADE_WORKSPACE/logs/comfyui.log" >&2 || true
+  exit 1
+fi
+echo "[facade] ComfyUI/H3 is ready."
 
 cd /opt/facade-studios/backend
 exec python -m uvicorn app:app --host 0.0.0.0 --port 7860
