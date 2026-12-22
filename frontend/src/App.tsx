@@ -177,8 +177,15 @@ export default function App() {
 
   const handleUploadAlbum = async (e: React.ChangeEvent<HTMLInputElement>) => {
     if (!project || !e.target.files?.[0]) return;
-    const p = await api.uploadAlbum(project.id, e.target.files[0]);
-    setProject(p);
+    try {
+      setErrorMsg(null);
+      const p = await api.uploadAlbum(project.id, e.target.files[0]);
+      setProject(p);
+    } catch (error: any) {
+      setErrorMsg(`Album upload failed: ${error.message}`);
+    } finally {
+      e.target.value = '';
+    }
   };
 
   const handleAutoSlice = async () => {

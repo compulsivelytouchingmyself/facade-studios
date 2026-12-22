@@ -9,6 +9,16 @@ REWRITER_MODELS="$FACADE_WORKSPACE/rewriter-models"
 
 mkdir -p "$FACADE_WORKSPACE" "$DATA_ROOT" "$MODEL_ROOT/loras/h3_studio" "$FACADE_WORKSPACE/logs"
 
+# Early hand-built container releases did not carry the Dockerfile's ffmpeg
+# layer. Audio uploads appear to finish in the browser, then fail when the
+# backend invokes ffprobe. Repair those images in place before serving the UI.
+if ! command -v ffmpeg >/dev/null 2>&1 || ! command -v ffprobe >/dev/null 2>&1; then
+  echo "[facade] FFmpeg tools are missing; installing the audio/video runtime."
+  apt-get update
+  DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ffmpeg
+  rm -rf /var/lib/apt/lists/*
+fi
+
 # These are Python/extension source directories despite their names. Keep this
 # guard close to PID 1 so a malformed image fails visibly instead of serving a
 # healthy-looking React shell with H3 permanently offline.

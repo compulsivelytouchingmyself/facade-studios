@@ -205,7 +205,12 @@ def _probe_audio_duration(path: Path) -> float:
         "ffprobe", "-v", "error", "-show_entries", "format=duration",
         "-of", "default=noprint_wrappers=1:nokey=1", str(path),
     ]
-    out = subprocess.check_output(cmd, text=True).strip()
+    try:
+        out = subprocess.check_output(cmd, text=True).strip()
+    except FileNotFoundError as exc:
+        raise RuntimeError(
+            "Audio upload requires ffprobe, but FFmpeg is not installed in this runtime."
+        ) from exc
     return float(out)
 
 
