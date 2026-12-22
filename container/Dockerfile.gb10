@@ -36,6 +36,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /opt/facade-studios
 COPY backend/ ./backend/
+COPY agent/ ./agent/
+COPY README.md ./README.md
 RUN python -m pip install --no-cache-dir -r backend/requirements.txt comfy-kitchen
 
 RUN set -eux; \
