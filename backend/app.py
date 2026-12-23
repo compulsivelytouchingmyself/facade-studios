@@ -76,6 +76,7 @@ LORA_CATALOG_PATH = LORAS_ROOT / "LORA_CATALOG.md"
 
 render_queue: asyncio.Queue[dict] = asyncio.Queue()
 cancelled_shots: set[str] = set()
+stop_all_epoch: int = 0
 active_render_info: dict[str, str] = {"project_id": "", "shot_id": "", "take_id": "", "state": "idle"}
 
 
@@ -236,8 +237,10 @@ def _mux_soundtrack_onto_take(video_src: Path, audio_src: Path, dst_mp4: Path, s
     )
 
 
-async def _render_single_shot(project_id: str, shot_id: str) -> Optional[str]:
+async def _render_single_shot(project_id: str, shot_id: str, job_epoch: Optional[int] = None) -> Optional[str]:
     """Render all queued takes for one shot; returns the first completed take_id (or approved_take_id)."""
+    if job_epoch is not None and job_epoch != stop_all_epoch:
+        return None
     cancelled_shots.discard(shot_id)
     proj = load_project(project_id)
     shot = next((s for s in proj.shots if s.id == shot_id), None)
@@ -313,7 +316,11 @@ async def _render_single_shot(project_id: str, shot_id: str) -> Optional[str]:
         latest_proj = load_project(project_id)
         latest_shot = next((s for s in latest_proj.shots if s.id == shot_id), None)
         approved_now = latest_shot.approved_take_id if latest_shot else None
-        if shot_id in cancelled_shots or (approved_now and approved_now != initial_approved_take_id):
+        if (
+            (job_epoch is not None and job_epoch != stop_all_epoch)
+            or shot_id in cancelled_shots
+            or (approved_now and approved_now != initial_approved_take_id)
+        ):
             for rem in latest_shot.takes if latest_shot else shot.takes:
                 if rem.status in ("queued", "running"):
                     rem.status = "cancelled"
@@ -411,7 +418,7 @@ async def _render_single_shot(project_id: str, shot_id: str) -> Optional[str]:
     return shot.approved_take_id or first_completed_id
 
 
-async def _run_yolo_batch(project_id: str, shot_ids: list[str], auto_assemble: bool) -> None:
+async def _run_yolo_batch(project_id: str, shot_ids: list[str], auto_assemble: bool, job_epoch: Optional[int] = None) -> None:
     """Execute a full YOLO continuous chain: enhance prompt -> 1 take -> approve -> chain overlap."""
     first_proj = load_project(project_id)
     first_shot = next((s for s in first_proj.shots if s.id == shot_ids[0]), None) if shot_ids else None
@@ -419,6 +426,8 @@ async def _run_yolo_batch(project_id: str, shot_ids: list[str], auto_assemble: b
     prev_take_id: Optional[str] = first_shot.parent_take_id if first_shot else None
 
     for idx, sid in enumerate(shot_ids):
+        if job_epoch is not None and job_epoch != stop_all_epoch:
+            return
         proj = load_project(project_id)
         shot = next((s for s in proj.shots if s.id == sid), None)
         if not shot:
@@ -484,9 +493,9 @@ async def _run_yolo_batch(project_id: str, shot_ids: list[str], auto_assemble: b
                 pass
         save_project(proj)
 
-        take_id = await _render_single_shot(project_id, sid)
-        if not take_id:
-            break
+        take_id = await _render_single_shot(project_id, sid, job_epoch=job_epoch)
+        if (job_epoch is not None and job_epoch != stop_all_epoch) or not take_id:
+            return
 
         # Auto-approve the single take and carry forward into the next shot
         proj = load_project(project_id)
@@ -518,14 +527,20 @@ async def _render_worker() -> None:
         try:
             kind = job.get("kind", "normal")
             project_id = job["project_id"]
+            job_epoch = job.get("epoch")
+            if job_epoch is not None and job_epoch != stop_all_epoch:
+                continue
             if kind == "yolo":
                 await _run_yolo_batch(
                     project_id=project_id,
                     shot_ids=job["shot_ids"],
                     auto_assemble=bool(job.get("auto_assemble", True)),
+                    job_epoch=job_epoch,
                 )
             else:
-                await _render_single_shot(project_id, job["shot_id"])
+                await _render_single_shot(project_id, job["shot_id"], job_epoch=job_epoch)
+            if job_epoch is not None and job_epoch != stop_all_epoch:
+                continue
             proj = load_project(project_id)
             sync_project_ids: set[str] = set()
             if (proj.hf_sync_enabled or proj.sync_after_render) and proj.hf_sync_repo.strip():
@@ -963,6 +978,7 @@ async def queue_shot_render(project_id: str, shot_id: str, req: RenderShotReques
             "project_id": project_id,
             "shot_ids": [item.id for item in remaining],
             "auto_assemble": shot.yolo_auto_assemble,
+            "epoch": stop_all_epoch,
         })
         return proj
 
@@ -978,7 +994,7 @@ async def queue_shot_render(project_id: str, shot_id: str, req: RenderShotReques
     )
     shot.status = "rendering"
     save_project(proj)
-    await render_queue.put({"kind": "normal", "project_id": project_id, "shot_id": shot_id})
+    await render_queue.put({"kind": "normal", "project_id": project_id, "shot_id": shot_id, "epoch": stop_all_epoch})
     return proj
 
 
@@ -1044,8 +1060,73 @@ async def queue_yolo_run(project_id: str, req: YoloRunRequest):
         "project_id": project_id,
         "shot_ids": created_ids,
         "auto_assemble": req.auto_assemble,
+        "epoch": stop_all_epoch,
     })
     return proj
+
+
+@app.post("/api/render/stop-all")
+async def stop_all_renders():
+    """Master kill switch: interrupt ComfyUI, drain queue, and cancel all queued/running takes."""
+    global stop_all_epoch
+    stop_all_epoch += 1
+
+    drained_jobs = 0
+    while not render_queue.empty():
+        try:
+            render_queue.get_nowait()
+            render_queue.task_done()
+            drained_jobs += 1
+        except asyncio.QueueEmpty:
+            break
+
+    active_shot_id = active_render_info.get("shot_id", "")
+    if active_shot_id:
+        cancelled_shots.add(active_shot_id)
+
+    await interrupt_comfy()
+
+    cancelled_takes = 0
+    projects_updated = 0
+    for pdir in sorted(PROJECTS_DIR.iterdir()) if PROJECTS_DIR.is_dir() else []:
+        pjson = pdir / "project.json"
+        if not pjson.is_file():
+            continue
+        try:
+            proj = Project.model_validate_json(pjson.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        changed = False
+        for shot in proj.shots:
+            shot_had_active = False
+            for take in shot.takes:
+                if take.status in ("queued", "running"):
+                    take.status = "cancelled"
+                    take.error = "Stopped by user (Stop All)"
+                    cancelled_takes += 1
+                    shot_had_active = True
+                    changed = True
+            if shot_had_active:
+                cancelled_shots.add(shot.id)
+            if shot.status == "rendering" or shot_had_active:
+                if shot.approved_take_id:
+                    shot.status = "approved"
+                elif any(t.status == "completed" for t in shot.takes):
+                    shot.status = "ready"
+                else:
+                    shot.status = "failed"
+                changed = True
+        if changed:
+            save_project(proj)
+            projects_updated += 1
+
+    active_render_info.update({"project_id": "", "shot_id": "", "take_id": "", "state": "idle"})
+    return {
+        "status": "stopped",
+        "cancelled_takes": cancelled_takes,
+        "drained_jobs": drained_jobs,
+        "projects_updated": projects_updated,
+    }
 
 
 @app.post("/api/projects/{project_id}/shots/{shot_id}/approve", response_model=Project)

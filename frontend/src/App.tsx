@@ -14,6 +14,7 @@ import {
   RotateCcw,
   Scissors,
   Sparkles,
+  Square,
   Trash2,
   Upload,
   Wand2,
@@ -120,6 +121,7 @@ export default function App() {
   const [yoloAlbumSlice, setYoloAlbumSlice] = useState(true);
   const [yoloAutoAssemble, setYoloAutoAssemble] = useState(true);
   const [yoloImportSummary, setYoloImportSummary] = useState('');
+  const [stoppingAll, setStoppingAll] = useState(false);
   const [runningYolo, setRunningYolo] = useState(false);
   const [clockNow, setClockNow] = useState(Date.now());
   const projectRef = useRef<Project | null>(null);
@@ -706,6 +708,19 @@ export default function App() {
     }
   };
 
+  const handleStopAll = async () => {
+    setStoppingAll(true);
+    try {
+      const res = await api.stopAll();
+      await refreshAll(project?.id);
+      setErrorMsg(`Stopped all renders (cancelled ${res.cancelled_takes} take(s), cleared ${res.drained_jobs} queued job(s)).`);
+    } catch (e: any) {
+      setErrorMsg(`Stop All failed: ${e.message}`);
+    } finally {
+      setStoppingAll(false);
+    }
+  };
+
   const handleJumpToRunningJob = async () => {
     const projectId = status?.active_render.project_id;
     const shotId = status?.active_render.shot_id;
@@ -772,6 +787,19 @@ export default function App() {
               Rendering {status.active_render.take_id} (Queue: {status.queue_depth})
             </button>
           )}
+          <button
+            onClick={handleStopAll}
+            disabled={stoppingAll}
+            className={`flex items-center gap-1.5 px-3 py-1.5 rounded font-bold border transition ${
+              status?.active_render.state === 'rendering' || (status?.queue_depth ?? 0) > 0
+                ? 'bg-rose-600 hover:bg-rose-500 text-white border-rose-400 shadow-lg shadow-rose-600/30'
+                : 'bg-rose-950/50 hover:bg-rose-900/60 text-rose-300 border-rose-800/70'
+            }`}
+            title="Interrupt the active render, clear the queue, and cancel all queued/running takes"
+          >
+            <Square className="w-3 h-3 fill-current" />
+            {stoppingAll ? 'Stopping…' : 'STOP ALL'}
+          </button>
           <div className={`px-2.5 py-1 rounded border ${status?.comfy.online ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300' : 'bg-rose-500/10 border-rose-500/30 text-rose-300'}`}>
             H3 Engine: {status?.comfy.online ? 'Online' : 'Offline'}
           </div>

@@ -145,6 +145,11 @@ export const api = {
       body: JSON.stringify({ take_id: takeId }),
     }),
 
+  stopAll: () =>
+    jsonFetch<{ status: string; cancelled_takes: number; drained_jobs: number; projects_updated: number }>('/api/render/stop-all', {
+      method: 'POST',
+    }),
+
   assembleFeature: (projectId: string) =>
     jsonFetch<Project>(`/api/projects/${projectId}/assemble`, { method: 'POST' }),
 
