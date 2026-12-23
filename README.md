@@ -71,6 +71,70 @@ The installer packages only the application source and sends it over SSH. On the
 
 Large assets are cached under `/workspace`, so rerunning the installer reuses completed downloads. Application projects and renders live under `/workspace/h3_studio_data` unless `H3_DATA_ROOT` is changed.
 
+## One-command Linux cloud install
+
+Run directly on your **ARM64** (GB10 / DGX Spark) or **x86_64** (H200, H100, B200, L40S, RTX 6000) Linux cloud instance:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/compulsivelytouchingmyself/facade-studios/main/install.sh | bash
+```
+
+This clones (or cleanly updates) Facade Studios into `/workspace/h3-studio`, runs `deploy/remote_setup_gb10.sh` (auto-detecting CPU architecture, CUDA version, GPU compute capability, and VRAM), builds the React UI, and registers/starts `h3-prompt-rewriter`, `comfyui-h3`, and `h3-studio` under Supervisor.
+
+## Manual install (on the Linux cloud instance)
+
+If you prefer to clone and run each step yourself on the cloud instance:
+
+1. **Prerequisites** (included on Vast's PyTorch images):
+   - Ubuntu Linux (`aarch64` or `x86_64`) with NVIDIA driver + CUDA toolkit
+   - Python virtualenv at `/venv/main` (with CUDA-enabled PyTorch preinstalled)
+   - `git`, `curl`, `supervisorctl`, and Node.js/npm (via `/opt/nvm`)
+   - `HF_TOKEN` exported in the environment (or sourced from `/opt/supervisor-scripts/utils/environment.sh`) with read access to the H3 model repositories
+
+2. **Clone the repository:**
+
+   ```bash
+   git clone https://github.com/compulsivelytouchingmyself/facade-studios.git /workspace/h3-studio
+   cd /workspace/h3-studio
+   ```
+
+3. **(Optional) Override defaults with environment variables:**
+
+   ```bash
+   export H3_STUDIO_DIR=/workspace/h3-studio
+   export H3_COMFY_DIR=/workspace/ComfyUI
+   export H3_DATA_ROOT=/workspace/h3_studio_data
+   export H3_REWRITER_DIR=/workspace/h3-rewriter
+   # Optional: force a specific text encoder (nvfp4_awq, int8_convrot, or bf16)
+   # export H3_TEXT_ENCODER=qwen3vl_32b_minimax_h3_int8_convrot.safetensors
+   # Optional: override ComfyUI VRAM flag ("--highvram" or "")
+   # export H3_COMFY_VRAM_FLAG="--highvram"
+   ```
+
+4. **Run the setup script:**
+
+   ```bash
+   chmod +x deploy/remote_setup_gb10.sh
+   bash deploy/remote_setup_gb10.sh
+   ```
+
+   This installs backend dependencies (preserving PyTorch), clones ComfyUI and H3 custom nodes, downloads the H3 models and matching `llama.cpp` CUDA runtime (`b13572`), builds the React frontend, and starts the Supervisor services on port `7860`.
+
+5. **Verify services:**
+
+   ```bash
+   supervisorctl status h3-prompt-rewriter comfyui-h3 h3-studio
+   curl -fsS http://127.0.0.1:7860/api/health
+   ```
+
+6. **Open the Studio privately from your local machine:**
+
+   ```bash
+   ssh -N -L 7860:127.0.0.1:7860 -p <PORT> root@<HOST>
+   ```
+
+   Then browse to `http://127.0.0.1:7860`.
+
 ## Container images (ARM64 & x86_64)
 
 Facade Studios builds container images for both architectures using `container/Dockerfile.gb10` (auto-selecting the matching `llama.cpp` CUDA build via `TARGETARCH`):
