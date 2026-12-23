@@ -6,6 +6,7 @@ from backend.lora_catalog import (
     read_catalog,
     resolve_common_name,
     split_yolo_lora_directive,
+    split_yolo_lora_directives,
     sync_catalog,
     upsert_catalog_entry,
     validate_common_name,
@@ -88,3 +89,13 @@ def test_yolo_directive_uses_last_separator_and_unknown_can_be_skipped():
 
     entries = [CatalogEntry("Known", "h3_studio/known.safetensors", "trigger")]
     assert resolve_common_name(entries, "Typo") is None
+
+
+def test_yolo_directives_support_multiple_comma_separated_loras():
+    prompt, names = split_yolo_lora_directives("neon street/////VelvetMotion, neon_noir , velvetmotion, ")
+    assert prompt == "neon street"
+    assert names == ["VelvetMotion", "neon_noir"]
+
+    prompt_single, single_names = split_yolo_lora_directives("plain prompt")
+    assert prompt_single == "plain prompt"
+    assert single_names == []

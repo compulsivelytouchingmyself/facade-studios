@@ -92,3 +92,43 @@ def test_yolo_retry_appends_instead_of_replacing(tmp_path: Path):
     finally:
         facade_app.PROJECTS_DIR = orig_projects_dir
         facade_app.render_queue = orig_queue
+
+
+def test_update_shot_preserves_server_takes_and_approval(tmp_path: Path):
+    orig_projects_dir = facade_app.PROJECTS_DIR
+    facade_app.PROJECTS_DIR = tmp_path
+    try:
+        server_take = TakeResult(id="take-1-done", seed=77, status="completed", video_url="/media/done.mp4")
+        shot = Shot(
+            id="shot-s1",
+            index=1,
+            title="Original",
+            takes=[server_take],
+            approved_take_id="take-1-done",
+            status="approved",
+        )
+        proj = Project(
+            id="proj-preserve",
+            name="Preserve",
+            created_at="2026-01-01T00:00:00+00:00",
+            updated_at="2026-01-01T00:00:00+00:00",
+            shots=[shot],
+        )
+        facade_app.save_project(proj)
+
+        stale_client_shot = Shot(
+            id="shot-s1",
+            index=1,
+            title="Renamed Title",
+            takes=[],
+            approved_take_id=None,
+            status="draft",
+        )
+        updated = facade_app.update_shot("proj-preserve", "shot-s1", stale_client_shot)
+        saved_shot = updated.shots[0]
+        assert saved_shot.title == "Renamed Title"
+        assert [t.id for t in saved_shot.takes] == ["take-1-done"]
+        assert saved_shot.approved_take_id == "take-1-done"
+        assert saved_shot.status == "approved"
+    finally:
+        facade_app.PROJECTS_DIR = orig_projects_dir

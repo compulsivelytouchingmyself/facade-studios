@@ -111,6 +111,7 @@ export interface YoloShotDraft {
   idea: string;
   duration_sec: number;
   lora_name: string;
+  lora_names?: string[];
   lora_strength: number;
   picture_asset_ids: string[];
   audio_asset_ids: string[];

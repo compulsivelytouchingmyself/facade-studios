@@ -34,6 +34,24 @@ def split_yolo_lora_directive(line: str) -> tuple[str, str]:
     return prompt.strip(), common_name.strip()
 
 
+def split_yolo_lora_directives(line: str) -> tuple[str, list[str]]:
+    """Split `prompt/////LoraA,LoraB,...` into (prompt, deduplicated_common_names)."""
+    prompt, raw_suffix = split_yolo_lora_directive(line)
+    if not raw_suffix:
+        return prompt, []
+    names: list[str] = []
+    seen: set[str] = set()
+    for part in raw_suffix.split(","):
+        candidate = part.strip()
+        if not candidate:
+            continue
+        key = candidate.casefold()
+        if key not in seen:
+            seen.add(key)
+            names.append(candidate)
+    return prompt, names
+
+
 def _single_line(value: str) -> str:
     return " ".join(value.replace("|", "\\|").split())
 

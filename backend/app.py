@@ -60,6 +60,7 @@ from lora_catalog import (
     mandatory_keywords_for_files,
     resolve_common_name,
     split_yolo_lora_directive,
+    split_yolo_lora_directives,
     sync_catalog,
     upsert_catalog_entry,
     validate_common_name,
@@ -852,6 +853,10 @@ def update_shot(project_id: str, shot_id: str, updated: Shot):
     for i, s in enumerate(proj.shots):
         if s.id == shot_id:
             updated.id = shot_id
+            # Never let a prompt/settings edit overwrite server-side render history
+            updated.takes = s.takes
+            updated.approved_take_id = s.approved_take_id
+            updated.status = s.status
             if not updated.raw_prompt.strip() and any([
                 updated.sections.subject_definitions,
                 updated.sections.detailed_description,
@@ -966,12 +971,23 @@ async def queue_yolo_run(project_id: str, req: YoloRunRequest):
     for i, item in enumerate(req.shots):
         sid = f"shot-{uuid.uuid4().hex[:8]}"
         dur = min(15.0, max(2.0, float(item.duration_sec)))
-        idea, inline_common_name = split_yolo_lora_directive(item.idea)
-        selected_lora = item.lora_name.strip()
-        if inline_common_name:
-            catalog_entry = resolve_common_name(_catalog_entries(), inline_common_name)
-            selected_lora = catalog_entry.filename if catalog_entry else ""
-        loras = [LoraConfig(name=selected_lora, strength=item.lora_strength, enabled=True)] if selected_lora else []
+        idea, inline_common_names = split_yolo_lora_directives(item.idea)
+        selected_loras: list[str] = []
+        seen_loras: set[str] = set()
+        if inline_common_names:
+            catalog = _catalog_entries()
+            for cname in inline_common_names:
+                catalog_entry = resolve_common_name(catalog, cname)
+                if catalog_entry and catalog_entry.filename.casefold() not in seen_loras:
+                    seen_loras.add(catalog_entry.filename.casefold())
+                    selected_loras.append(catalog_entry.filename)
+        else:
+            for raw_name in [*(item.lora_names or []), item.lora_name]:
+                clean_name = (raw_name or "").strip()
+                if clean_name and clean_name.casefold() not in seen_loras:
+                    seen_loras.add(clean_name.casefold())
+                    selected_loras.append(clean_name)
+        loras = [LoraConfig(name=fname, strength=item.lora_strength, enabled=True) for fname in selected_loras]
         shot = Shot(
             id=sid,
             index=base_idx + i,

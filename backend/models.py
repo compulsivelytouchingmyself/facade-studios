@@ -170,6 +170,7 @@ class YoloShotItem(BaseModel):
     idea: str
     duration_sec: float = 12.0
     lora_name: str = ""
+    lora_names: list[str] = Field(default_factory=list)
     lora_strength: float = 1.0
     picture_asset_ids: list[str] = Field(default_factory=list)
     audio_asset_ids: list[str] = Field(default_factory=list)

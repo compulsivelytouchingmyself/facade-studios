@@ -577,16 +577,28 @@ export default function App() {
       const imported: YoloShotDraft[] = lines.map((line, i) => {
         const separatorAt = line.lastIndexOf('/////');
         const prompt = separatorAt >= 0 ? line.slice(0, separatorAt).trim() : line;
-        const commonName = separatorAt >= 0 ? line.slice(separatorAt + 5).trim().toLowerCase() : '';
-        const catalogEntry = (status?.lora_catalog || []).find(
-          (entry) => entry.common_name.toLowerCase() === commonName,
-        );
+        const rawSuffix = separatorAt >= 0 ? line.slice(separatorAt + 5).trim() : '';
+        const catalog = status?.lora_catalog || [];
+        const matchedFilenames: string[] = [];
+        const seen = new Set<string>();
+        if (rawSuffix) {
+          for (const token of rawSuffix.split(',')) {
+            const commonName = token.trim().toLowerCase();
+            if (!commonName) continue;
+            const entry = catalog.find((item) => item.common_name.toLowerCase() === commonName);
+            if (entry && !seen.has(entry.filename.toLowerCase())) {
+              seen.add(entry.filename.toLowerCase());
+              matchedFilenames.push(entry.filename);
+            }
+          }
+        }
         return {
           id: `y-${Date.now()}-${i}-${Math.random().toString(36).slice(2, 6)}`,
           title: `YOLO Shot ${base.length + i + 1}`,
           idea: prompt,
           duration_sec: 12,
-          lora_name: catalogEntry?.filename || '',
+          lora_name: matchedFilenames[0] || '',
+          lora_names: matchedFilenames,
           lora_strength: 1.0,
           picture_asset_ids: [],
           audio_asset_ids: [],
@@ -616,6 +628,25 @@ export default function App() {
     );
   };
 
+  const toggleYoloLora = (shotId: string, filename: string) => {
+    setYoloShots((prev) =>
+      prev.map((s) => {
+        if (s.id !== shotId) return s;
+        const current = s.lora_names && s.lora_names.length > 0
+          ? s.lora_names
+          : (s.lora_name ? [s.lora_name] : []);
+        const next = current.includes(filename)
+          ? current.filter((x) => x !== filename)
+          : [...current, filename];
+        return {
+          ...s,
+          lora_names: next,
+          lora_name: next[0] || '',
+        };
+      })
+    );
+  };
+
   const handleRunYolo = async () => {
     if (!project) return;
     const valid = yoloShots.filter((s) => s.idea.trim().length > 0);
@@ -626,15 +657,21 @@ export default function App() {
     setRunningYolo(true);
     try {
       const p = await api.runYolo(project.id, {
-        shots: valid.map((s) => ({
-          title: s.title,
-          idea: s.idea,
-          duration_sec: s.duration_sec,
-          lora_name: s.lora_name,
-          lora_strength: s.lora_strength,
-          picture_asset_ids: s.picture_asset_ids,
-          audio_asset_ids: s.audio_asset_ids,
-        })),
+        shots: valid.map((s) => {
+          const loraList = s.lora_names && s.lora_names.length > 0
+            ? s.lora_names
+            : (s.lora_name ? [s.lora_name] : []);
+          return {
+            title: s.title,
+            idea: s.idea,
+            duration_sec: s.duration_sec,
+            lora_name: loraList[0] || '',
+            lora_names: loraList,
+            lora_strength: s.lora_strength,
+            picture_asset_ids: s.picture_asset_ids,
+            audio_asset_ids: s.audio_asset_ids,
+          };
+        }),
         megapixels: yoloMp,
         aspect_ratio: yoloAspect,
         steps: yoloSteps,
@@ -950,7 +987,7 @@ export default function App() {
                   </div>
                 </div>
                 <p className="text-[11px] text-zinc-500">
-                  One prompt per line. Add <span className="font-mono text-amber-300">/////CommonName</span> to select a cataloged LoRA; unknown names are skipped.
+                  One prompt per line. Add <span className="font-mono text-amber-300">/////LoraA,LoraB</span> (comma-separated) to attach multiple cataloged LoRAs; unknown names are skipped.
                 </p>
 
                 <div className="space-y-3">
@@ -986,30 +1023,50 @@ export default function App() {
                       <textarea
                         rows={4}
                         className="w-full resize-y bg-zinc-950 border border-zinc-800 rounded p-2 text-xs leading-5"
-                        placeholder={`Shot ${idx + 1} prompt idea/////OptionalLoraName`}
+                        placeholder={`Shot ${idx + 1} prompt idea/////LoraA,LoraB`}
                         value={ys.idea}
                         onChange={(e) => updateYoloShot(ys.id, { idea: e.target.value })}
                       />
 
                       <div className="grid grid-cols-2 gap-2 text-xs">
-                        <div className="flex items-center gap-1.5">
-                          <select
-                            className="flex-1 bg-zinc-950 border border-zinc-800 rounded px-2 py-1 text-xs"
-                            value={ys.lora_name}
-                            onChange={(e) => updateYoloShot(ys.id, { lora_name: e.target.value })}
-                          >
-                            <option value="">No LoRA</option>
-                            {(status?.lora_catalog || []).map((entry) => (
-                              <option key={entry.filename} value={entry.filename}>{entry.common_name}</option>
-                            ))}
-                          </select>
-                          <input
-                            type="number" min={0} max={2} step={0.05}
-                            className="w-16 bg-zinc-950 border border-zinc-800 rounded px-1.5 py-1 text-xs text-right"
-                            value={ys.lora_strength}
-                            onChange={(e) => updateYoloShot(ys.id, { lora_strength: Number(e.target.value) })}
-                            title="LoRA strength"
-                          />
+                        <div className="space-y-1.5">
+                          <div className="flex flex-wrap items-center gap-1 bg-zinc-950 border border-zinc-800 rounded px-2 py-1 min-h-[28px]">
+                            <span className="text-[10px] text-zinc-500 mr-1">LoRAs:</span>
+                            {(status?.lora_catalog || []).map((entry) => {
+                              const activeList = ys.lora_names && ys.lora_names.length > 0
+                                ? ys.lora_names
+                                : (ys.lora_name ? [ys.lora_name] : []);
+                              const selected = activeList.includes(entry.filename);
+                              return (
+                                <button
+                                  key={entry.filename}
+                                  type="button"
+                                  onClick={() => toggleYoloLora(ys.id, entry.filename)}
+                                  className={`px-1.5 py-0.5 rounded text-[10px] border ${
+                                    selected
+                                      ? 'bg-amber-500/25 border-amber-400 text-amber-200'
+                                      : 'bg-zinc-900 border-zinc-700 text-zinc-400 hover:border-zinc-500'
+                                  }`}
+                                  title={entry.mandatory_keywords ? `Keywords: ${entry.mandatory_keywords}` : entry.filename}
+                                >
+                                  {entry.common_name}
+                                </button>
+                              );
+                            })}
+                            {(status?.lora_catalog || []).length === 0 && (
+                              <span className="text-[10px] text-zinc-600">No cataloged LoRAs</span>
+                            )}
+                          </div>
+                          <div className="flex items-center gap-1.5 text-[11px] text-zinc-400">
+                            <span>Strength</span>
+                            <input
+                              type="number" min={0} max={2} step={0.05}
+                              className="w-16 bg-zinc-950 border border-zinc-800 rounded px-1.5 py-0.5 text-xs text-right text-zinc-100"
+                              value={ys.lora_strength}
+                              onChange={(e) => updateYoloShot(ys.id, { lora_strength: Number(e.target.value) })}
+                              title="LoRA strength applied to selected LoRAs"
+                            />
+                          </div>
                         </div>
 
                         <div className="flex flex-wrap items-center gap-1 bg-zinc-950 border border-zinc-800 rounded px-2 py-1 min-h-[28px]">
