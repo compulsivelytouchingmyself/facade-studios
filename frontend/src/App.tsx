@@ -119,6 +119,7 @@ export default function App() {
   const [yoloOverlap, setYoloOverlap] = useState(39);
   const [yoloAlbumSlice, setYoloAlbumSlice] = useState(true);
   const [yoloAutoAssemble, setYoloAutoAssemble] = useState(true);
+  const [yoloImportSummary, setYoloImportSummary] = useState('');
   const [runningYolo, setRunningYolo] = useState(false);
   const [clockNow, setClockNow] = useState(Date.now());
   const projectRef = useRef<Project | null>(null);
@@ -571,41 +572,59 @@ export default function App() {
       e.target.value = '';
       return;
     }
+    const catalog = status?.lora_catalog || [];
+    const looseKey = (v: string) => v.toLowerCase().replace(/[-_.]+/g, '');
+    let matchedCount = 0;
+    const unmatched: string[] = [];
+    const imported: YoloShotDraft[] = lines.map((line, i) => {
+      const separatorAt = line.lastIndexOf('/////');
+      const prompt = separatorAt >= 0 ? line.slice(0, separatorAt).trim() : line;
+      const rawSuffix = separatorAt >= 0 ? line.slice(separatorAt + 5).trim() : '';
+      const matchedFilenames: string[] = [];
+      const seen = new Set<string>();
+      if (rawSuffix) {
+        for (const token of rawSuffix.split(',')) {
+          const cleaned = token.trim().replace(/^["'`;.]+|["'`;.]+$/g, '');
+          const commonName = cleaned.toLowerCase();
+          if (!commonName) continue;
+          const exact = catalog.find((item) => item.common_name.toLowerCase() === commonName);
+          const loose = !exact ? catalog.find((item) => looseKey(item.common_name) === looseKey(commonName)) : undefined;
+          const entry = exact || loose;
+          if (entry) {
+            if (!seen.has(entry.filename.toLowerCase())) {
+              seen.add(entry.filename.toLowerCase());
+              matchedFilenames.push(entry.filename);
+              matchedCount += 1;
+            }
+          } else if (!unmatched.includes(cleaned)) {
+            unmatched.push(cleaned);
+          }
+        }
+      }
+      return {
+        id: `y-${Date.now()}-${i}-${Math.random().toString(36).slice(2, 6)}`,
+        title: `YOLO Shot ${i + 1}`,
+        idea: prompt,
+        duration_sec: 12,
+        lora_name: matchedFilenames[0] || '',
+        lora_names: matchedFilenames,
+        lora_strength: 1.0,
+        picture_asset_ids: [],
+        audio_asset_ids: [],
+      };
+    });
     setYoloShots((prev) => {
       const replaceStarter = prev.length === 1 && !prev[0].idea.trim();
       const base = replaceStarter ? [] : prev;
-      const imported: YoloShotDraft[] = lines.map((line, i) => {
-        const separatorAt = line.lastIndexOf('/////');
-        const prompt = separatorAt >= 0 ? line.slice(0, separatorAt).trim() : line;
-        const rawSuffix = separatorAt >= 0 ? line.slice(separatorAt + 5).trim() : '';
-        const catalog = status?.lora_catalog || [];
-        const matchedFilenames: string[] = [];
-        const seen = new Set<string>();
-        if (rawSuffix) {
-          for (const token of rawSuffix.split(',')) {
-            const commonName = token.trim().toLowerCase();
-            if (!commonName) continue;
-            const entry = catalog.find((item) => item.common_name.toLowerCase() === commonName);
-            if (entry && !seen.has(entry.filename.toLowerCase())) {
-              seen.add(entry.filename.toLowerCase());
-              matchedFilenames.push(entry.filename);
-            }
-          }
-        }
-        return {
-          id: `y-${Date.now()}-${i}-${Math.random().toString(36).slice(2, 6)}`,
-          title: `YOLO Shot ${base.length + i + 1}`,
-          idea: prompt,
-          duration_sec: 12,
-          lora_name: matchedFilenames[0] || '',
-          lora_names: matchedFilenames,
-          lora_strength: 1.0,
-          picture_asset_ids: [],
-          audio_asset_ids: [],
-        };
-      });
-      return [...base, ...imported];
+      return [
+        ...base,
+        ...imported.map((item, idx) => ({ ...item, title: `YOLO Shot ${base.length + idx + 1}` })),
+      ];
     });
+    setYoloImportSummary(
+      `Imported ${imported.length} shot(s) · ${matchedCount} LoRA tag(s) matched` +
+      (unmatched.length > 0 ? ` · skipped unknown: ${unmatched.join(', ')}` : '')
+    );
     e.target.value = '';
   };
 
@@ -989,6 +1008,12 @@ export default function App() {
                 <p className="text-[11px] text-zinc-500">
                   One prompt per line. Add <span className="font-mono text-amber-300">/////LoraA,LoraB</span> (comma-separated) to attach multiple cataloged LoRAs; unknown names are skipped.
                 </p>
+                {yoloImportSummary && (
+                  <div className="text-[11px] px-2.5 py-1.5 rounded bg-zinc-900 border border-amber-500/30 text-amber-200 flex items-center justify-between gap-2">
+                    <span>{yoloImportSummary}</span>
+                    <button onClick={() => setYoloImportSummary('')} className="text-zinc-400 hover:text-zinc-200 underline">Dismiss</button>
+                  </div>
+                )}
 
                 <div className="space-y-3">
                   {yoloShots.map((ys, idx) => (

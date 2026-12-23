@@ -147,8 +147,20 @@ def upsert_catalog_entry(path: Path, entry: CatalogEntry) -> list[CatalogEntry]:
 
 
 def resolve_common_name(entries: list[CatalogEntry], common_name: str) -> CatalogEntry | None:
-    needle = common_name.strip().casefold()
-    return next((entry for entry in entries if entry.common_name.casefold() == needle), None)
+    cleaned = common_name.strip().strip("\"'`;.")
+    needle = cleaned.casefold()
+    if not needle:
+        return None
+    exact = next((entry for entry in entries if entry.common_name.casefold() == needle), None)
+    if exact:
+        return exact
+    loose = re.sub(r"[-_.]+", "", needle)
+    if loose:
+        return next(
+            (entry for entry in entries if re.sub(r"[-_.]+", "", entry.common_name.casefold()) == loose),
+            None,
+        )
+    return None
 
 
 def mandatory_keywords_for_files(entries: list[CatalogEntry], filenames: list[str]) -> str:
