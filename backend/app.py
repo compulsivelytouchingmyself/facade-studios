@@ -217,6 +217,25 @@ def _probe_audio_duration(path: Path) -> float:
     return float(out)
 
 
+def _mux_soundtrack_onto_take(video_src: Path, audio_src: Path, dst_mp4: Path, start_sec: float) -> None:
+    """Replace a take's generated audio with the exact aligned soundtrack segment."""
+    dst_mp4.parent.mkdir(parents=True, exist_ok=True)
+    audio_args = ["-ss", f"{max(0.0, start_sec):.3f}"] if start_sec > 0 else []
+    subprocess.run(
+        [
+            "ffmpeg", "-y",
+            "-i", str(video_src),
+            *audio_args,
+            "-i", str(audio_src),
+            "-map", "0:v:0", "-map", "1:a:0",
+            "-c:v", "copy", "-c:a", "aac", "-b:a", "256k", "-shortest",
+            str(dst_mp4),
+        ],
+        check=True,
+        capture_output=True,
+    )
+
+
 async def _render_single_shot(project_id: str, shot_id: str) -> Optional[str]:
     """Render all queued takes for one shot; returns the first completed take_id (or approved_take_id)."""
     cancelled_shots.discard(shot_id)
@@ -346,7 +365,12 @@ async def _render_single_shot(project_id: str, shot_id: str) -> Optional[str]:
             take_dir = _project_dir(project_id) / "shots" / shot.id
             take_dir.mkdir(parents=True, exist_ok=True)
             dst_mp4 = take_dir / f"{take.id}.mp4"
-            shutil.copy2(out_src, dst_mp4)
+            if shot.use_album_slice and proj.album_path and Path(proj.album_path).is_file():
+                overlap_sec = (max(0, int(shot.overlap_frames)) / 24.0) if cont_rel else 0.0
+                mux_start = max(0.0, float(shot.start_sec) - overlap_sec)
+                _mux_soundtrack_onto_take(Path(out_src), Path(proj.album_path), dst_mp4, mux_start)
+            else:
+                shutil.copy2(out_src, dst_mp4)
             last_png = take_dir / f"{take.id}_last.png"
             extract_last_frame_ffmpeg(dst_mp4, last_png)
 
