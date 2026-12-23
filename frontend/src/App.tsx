@@ -20,7 +20,7 @@ import {
   Zap,
 } from 'lucide-react';
 import { api } from './api';
-import { Project, Shot, ShotSections, SystemStatus, YoloShotDraft } from './types';
+import { Project, Shot, SystemStatus, YoloShotDraft } from './types';
 
 function formatTime(sec: number): string {
   const m = Math.floor(sec / 60);
@@ -40,7 +40,21 @@ function formatElapsed(startedAt?: string, now = Date.now()): string {
   return `${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}`;
 }
 
+function refinedPromptForShot(shot: Shot): string {
+  if (shot.raw_prompt.trim()) return shot.raw_prompt;
+  const sections: Array<[string, string]> = [
+    ['subject_definitions', shot.sections.subject_definitions],
+    ['summary', shot.sections.summary],
+    ['retention_analysis', shot.sections.retention_analysis],
+    ['detailed_description', shot.sections.detailed_description],
+    ['overall_soundscape', shot.sections.overall_soundscape],
+    ['non_diegetic_music', shot.sections.non_diegetic_music],
+  ];
+  return sections.map(([name, value]) => `${name}:\n${value || 'N/A'}`).join('\n\n');
+}
+
 export default function App() {
+  const [workspaceTab, setWorkspaceTab] = useState<'shots' | 'tracks' | 'outputs' | 'settings'>('shots');
   const [status, setStatus] = useState<SystemStatus | null>(null);
   const [projects, setProjects] = useState<Project[]>([]);
   const [project, setProject] = useState<Project | null>(null);
@@ -94,6 +108,10 @@ export default function App() {
   useEffect(() => {
     projectRef.current = project;
   }, [project]);
+
+  useEffect(() => {
+    setIdeaInput(activeShot?.user_prompt || activeShot?.yolo_original_prompt || '');
+  }, [activeShot?.id]);
 
   const refreshAll = async (selectedProjId?: string) => {
     try {
@@ -236,11 +254,6 @@ export default function App() {
     }, 500);
   };
 
-  const updateSections = (patch: Partial<ShotSections>) => {
-    if (!activeShot) return;
-    updateActiveShot({ sections: { ...activeShot.sections, ...patch }, raw_prompt: '' });
-  };
-
   const saveActiveShot = async (shotToSave?: Shot) => {
     if (!project || !(shotToSave || activeShot)) return;
     setSaving(true);
@@ -311,16 +324,16 @@ export default function App() {
     }
   };
 
-  const handleApproveAndAdvance = async (takeId: string, nextMode: 'cut' | 'continue') => {
-    if (!project || !activeShot) return;
-    const p1 = await api.approveTake(project.id, activeShot.id, takeId);
-    const nextIdx = p1.shots.findIndex((s) => s.id === activeShot.id) + 1;
+  const handleApproveAndAdvance = async (takeId: string, nextMode: 'cut' | 'continue', shot = activeShot) => {
+    if (!project || !shot) return;
+    const p1 = await api.approveTake(project.id, shot.id, takeId);
+    const nextIdx = p1.shots.findIndex((s) => s.id === shot.id) + 1;
     if (nextIdx < p1.shots.length) {
       const nextShot = p1.shots[nextIdx];
       const updatedNext: Shot = {
         ...nextShot,
         mode: nextMode,
-        parent_shot_id: nextMode === 'continue' ? activeShot.id : undefined,
+        parent_shot_id: nextMode === 'continue' ? shot.id : undefined,
         parent_take_id: nextMode === 'continue' ? takeId : undefined,
       };
       const p2 = await api.updateShot(p1.id, updatedNext);
@@ -330,7 +343,7 @@ export default function App() {
       const p2 = await api.createShot(p1.id, {
         mode: nextMode,
         duration_sec: 12,
-        parent_shot_id: nextMode === 'continue' ? activeShot.id : undefined,
+        parent_shot_id: nextMode === 'continue' ? shot.id : undefined,
         parent_take_id: nextMode === 'continue' ? takeId : undefined,
       });
       setProject(p2);
@@ -589,6 +602,7 @@ export default function App() {
         setProjectPromptInput(runningProject.project_prompt || '');
       }
       setActiveShotId(shotId);
+      setWorkspaceTab('outputs');
     } catch (e: any) {
       setErrorMsg(e.message);
     }
@@ -674,47 +688,51 @@ export default function App() {
         </div>
       )}
 
+      <nav className="border-b border-zinc-800 bg-zinc-900/45 px-4 py-2 flex items-center gap-2">
+        {([
+          ['shots', 'Shot Studio', Clapperboard],
+          ['tracks', 'Track Splitting', Music],
+          ['outputs', 'Outputs & Queue', Film],
+          ['settings', 'Project Settings', Sparkles],
+        ] as const).map(([tab, label, Icon]) => (
+          <button
+            key={tab}
+            onClick={() => setWorkspaceTab(tab)}
+            className={`px-3.5 py-1.5 rounded-md border text-xs font-semibold flex items-center gap-1.5 transition ${
+              workspaceTab === tab
+                ? 'bg-sky-600/20 border-sky-500/60 text-sky-200'
+                : 'bg-zinc-900 border-zinc-800 text-zinc-400 hover:text-zinc-200 hover:border-zinc-700'
+            }`}
+          >
+            <Icon className="w-3.5 h-3.5" /> {label}
+            {tab === 'outputs' && status && status.queue_depth > 0 && (
+              <span className="rounded-full bg-amber-500 px-1.5 py-0.5 text-[10px] font-bold text-zinc-950">
+                {status.queue_depth}
+              </span>
+            )}
+          </button>
+        ))}
+      </nav>
+
       {/* Main 3-Column Studio */}
       {!project ? (
         <div className="flex-1 flex items-center justify-center text-zinc-400 text-sm">
           Create or select a film project in the top bar to begin.
         </div>
       ) : (
+        <>
+        {workspaceTab === 'shots' && (
         <div className="flex-1 grid grid-cols-12 overflow-hidden">
-          {/* Left Rail: Album & Shot Timeline */}
+          {/* Left Rail: Shot Timeline */}
           <aside className="col-span-3 border-r border-zinc-800 flex flex-col bg-zinc-900/30 overflow-hidden">
-            <div className="p-3 border-b border-zinc-800 space-y-2">
-              <div className="flex items-center justify-between">
-                <span className="text-xs font-semibold uppercase tracking-wider text-zinc-400 flex items-center gap-1.5">
-                  <Music className="w-3.5 h-3.5 text-sky-400" /> Album Soundtrack
-                </span>
-                {project.album_duration_sec > 0 && (
-                  <span className="text-xs text-zinc-400">{formatTime(project.album_duration_sec)}</span>
-                )}
-              </div>
-              <label className="block cursor-pointer text-xs text-center py-1.5 px-2 rounded border border-dashed border-zinc-700 hover:border-sky-500 text-zinc-300">
-                <Upload className="w-3.5 h-3.5 inline mr-1" />
-                {project.album_filename || 'Upload Album Audio (MP3 / WAV)'}
-                <input type="file" accept="audio/*" className="hidden" onChange={handleUploadAlbum} />
-              </label>
-              {project.album_url && (
-                <audio controls src={project.album_url} className="w-full h-8" />
-              )}
-              <div className="flex gap-1.5">
-                <button
-                  onClick={handleAutoSlice}
-                  disabled={!project.album_url}
-                  className="flex-1 py-1.5 rounded bg-zinc-800 hover:bg-zinc-700 disabled:opacity-40 text-xs flex items-center justify-center gap-1"
-                >
-                  <Scissors className="w-3.5 h-3.5" /> Auto-Slice 12s
-                </button>
-                <button
-                  onClick={() => handleAddShot('cut')}
-                  className="py-1.5 px-2.5 rounded bg-sky-600/20 hover:bg-sky-600/30 text-sky-300 border border-sky-500/30 text-xs flex items-center gap-1"
-                >
-                  <Plus className="w-3.5 h-3.5" /> Shot
-                </button>
-              </div>
+            <div className="p-3 border-b border-zinc-800 flex items-center justify-between gap-2">
+              <span className="text-xs font-semibold uppercase tracking-wider text-zinc-400">Shot Timeline</span>
+              <button
+                onClick={() => handleAddShot('cut')}
+                className="py-1.5 px-2.5 rounded bg-sky-600/20 hover:bg-sky-600/30 text-sky-300 border border-sky-500/30 text-xs flex items-center gap-1"
+              >
+                <Plus className="w-3.5 h-3.5" /> Shot
+              </button>
             </div>
 
             <div className="flex-1 overflow-y-auto p-2 space-y-1.5">
@@ -788,13 +806,6 @@ export default function App() {
 
           {/* Center: Prompt Studio + Take Audition Grid (or YOLO Overnight Batch) */}
           <main className="col-span-6 flex flex-col overflow-y-auto p-4 space-y-4">
-            {project.assembled_video_url && (
-              <div className="p-3 rounded-lg bg-emerald-950/30 border border-emerald-700/50 space-y-2">
-                <div className="text-xs font-semibold text-emerald-300">Assembled Feature Master</div>
-                <video controls src={project.assembled_video_url} className="w-full max-h-64 rounded bg-black" />
-              </div>
-            )}
-
             {studioMode === 'yolo' ? (
               <div className="space-y-4">
                 <div className="p-4 rounded-xl bg-amber-950/25 border border-amber-500/40 space-y-3">
@@ -911,8 +922,9 @@ export default function App() {
                         )}
                       </div>
 
-                      <input
-                        className="w-full bg-zinc-950 border border-zinc-800 rounded p-2 text-xs"
+                      <textarea
+                        rows={4}
+                        className="w-full resize-y bg-zinc-950 border border-zinc-800 rounded p-2 text-xs leading-5"
                         placeholder={`Shot ${idx + 1} prompt idea/////OptionalLoraName`}
                         value={ys.idea}
                         onChange={(e) => updateYoloShot(ys.id, { idea: e.target.value })}
@@ -1146,12 +1158,16 @@ export default function App() {
                     </label>
                   </div>
 
-                  <div className="flex gap-2">
-                    <input
-                      className="flex-1 bg-zinc-950 border border-zinc-800 rounded px-3 py-1.5 text-sm"
+                  <div className="flex items-stretch gap-2">
+                    <textarea
+                      rows={7}
+                      className="flex-1 resize-y bg-zinc-950 border border-zinc-800 rounded px-3 py-2 text-sm leading-6"
                       placeholder="Describe your shot idea in plain words (e.g. 'Protagonist walks into neon diner, camera orbits…')"
                       value={ideaInput}
-                      onChange={(e) => setIdeaInput(e.target.value)}
+                      onChange={(e) => {
+                        setIdeaInput(e.target.value);
+                        updateActiveShot({ user_prompt: e.target.value });
+                      }}
                     />
                     <button
                       onClick={handleRewritePrompt}
@@ -1162,49 +1178,30 @@ export default function App() {
                     </button>
                   </div>
 
-                  <div className="grid grid-cols-2 gap-2 text-xs">
-                    <label className="space-y-1">
-                      <span className="text-zinc-400">subject_definitions</span>
-                      <textarea
-                        rows={3}
-                        className="w-full bg-zinc-950 border border-zinc-800 rounded p-2 font-mono text-[11px]"
-                        value={activeShot.sections.subject_definitions}
-                        onChange={(e) => updateSections({ subject_definitions: e.target.value })}
-                      />
-                    </label>
-                    <label className="space-y-1">
-                      <span className="text-zinc-400">retention_analysis</span>
-                      <textarea
-                        rows={3}
-                        className="w-full bg-zinc-950 border border-zinc-800 rounded p-2 font-mono text-[11px]"
-                        value={activeShot.sections.retention_analysis}
-                        onChange={(e) => updateSections({ retention_analysis: e.target.value })}
-                      />
-                    </label>
-                  </div>
-
                   <label className="block space-y-1 text-xs">
-                    <span className="text-zinc-400">detailed_description (camera, action, dialogue &lt;d&gt;[English] ...&lt;/d&gt;)</span>
+                    <span className="text-zinc-400">Refined H3 prompt</span>
                     <textarea
-                      rows={4}
-                      className="w-full bg-zinc-950 border border-zinc-800 rounded p-2 font-mono text-[11px]"
-                      value={activeShot.sections.detailed_description}
-                      onChange={(e) => updateSections({ detailed_description: e.target.value })}
+                      rows={15}
+                      className="w-full resize-y bg-zinc-950 border border-zinc-800 rounded p-3 font-mono text-[11px] leading-5"
+                      placeholder="The prompt upscaler's complete production prompt appears here as one editable document."
+                      value={refinedPromptForShot(activeShot)}
+                      onChange={(e) => updateActiveShot({ raw_prompt: e.target.value })}
                     />
                   </label>
                 </div>
 
                 {/* 4-Take Audition Grid */}
+                {activeShot && false && (
                 <div className="space-y-2">
                   <div className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
-                    Candidate Takes ({activeShot.takes.length})
+                    Candidate Takes ({activeShot!.takes.length})
                   </div>
                   <div className="grid grid-cols-2 gap-3">
-                    {activeShot.takes.map((take, idx) => (
+                    {activeShot!.takes.map((take, idx) => (
                       <div
                         key={take.id}
                         className={`relative p-2.5 rounded-lg border bg-zinc-900 space-y-2 ${
-                          activeShot.approved_take_id === take.id ? 'border-emerald-500' : 'border-zinc-800'
+                          activeShot!.approved_take_id === take.id ? 'border-emerald-500' : 'border-zinc-800'
                         }`}
                       >
                         <div className="grid grid-cols-3 items-center gap-2 text-xs">
@@ -1218,7 +1215,7 @@ export default function App() {
                             </span>
                             {take.status === 'failed' && (
                               <button
-                                onClick={() => handleRetryShot(activeShot.id, activeShot.takes.length || 1)}
+                                onClick={() => handleRetryShot(activeShot!.id, activeShot!.takes.length || 1)}
                                 className="px-1.5 py-0.5 rounded bg-rose-500/20 hover:bg-rose-500/35 text-rose-200 border border-rose-500/40 text-[10px] inline-flex items-center gap-1"
                               >
                                 <RotateCcw className="w-2.5 h-2.5" /> Retry
@@ -1253,6 +1250,7 @@ export default function App() {
                     ))}
                   </div>
                 </div>
+                )}
               </>
             )}
           </main>
@@ -1349,6 +1347,7 @@ export default function App() {
               )}
             </div>
 
+            {project && false && (<>
             <div className="space-y-2 border-t border-zinc-800 pt-3">
               <div className="text-xs font-semibold uppercase tracking-wider text-zinc-400 flex items-center gap-1.5">
                 <Layers className="w-3.5 h-3.5 text-sky-400" /> Import H3 LoRA
@@ -1459,14 +1458,180 @@ export default function App() {
                   {syncingHf ? 'Syncing…' : 'Sync All Now'}
                 </button>
               </div>
-              {project.last_hf_sync_status && (
-                <div className="text-[11px] text-zinc-400 truncate" title={project.last_hf_sync_status}>
-                  {project.last_hf_sync_status}
+              {project!.last_hf_sync_status && (
+                <div className="text-[11px] text-zinc-400 truncate" title={project!.last_hf_sync_status}>
+                  {project!.last_hf_sync_status}
                 </div>
               )}
             </div>
+            </>)}
           </aside>
         </div>
+        )}
+
+        {workspaceTab === 'tracks' && (
+          <main className="flex-1 overflow-y-auto p-6">
+            <div className="mx-auto max-w-6xl space-y-5">
+              <div>
+                <h2 className="text-lg font-semibold flex items-center gap-2"><Music className="w-5 h-5 text-sky-400" /> Track Splitting</h2>
+                <p className="text-sm text-zinc-500">Upload the project soundtrack, audition it, split it into shot-length sections, and hear every resulting slice.</p>
+              </div>
+              <section className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-5 space-y-4">
+                <div className="flex items-center justify-between gap-3">
+                  <div>
+                    <div className="font-medium">{project.album_filename || 'No project soundtrack loaded'}</div>
+                    <div className="text-xs text-zinc-500">{project.album_duration_sec > 0 ? `${formatTime(project.album_duration_sec)} total` : 'MP3, WAV, FLAC, or another browser-supported audio file'}</div>
+                  </div>
+                  <label className="cursor-pointer px-4 py-2 rounded bg-sky-600 hover:bg-sky-500 text-sm font-medium flex items-center gap-2">
+                    <Upload className="w-4 h-4" /> {project.album_url ? 'Replace Soundtrack' : 'Upload Soundtrack'}
+                    <input type="file" accept="audio/*" className="hidden" onChange={handleUploadAlbum} />
+                  </label>
+                </div>
+                {project.album_url && <audio controls src={project.album_url} className="w-full" />}
+                <div className="flex items-center gap-2">
+                  <button
+                    onClick={handleAutoSlice}
+                    disabled={!project.album_url}
+                    className="px-4 py-2 rounded bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 text-sm flex items-center gap-2"
+                  >
+                    <Scissors className="w-4 h-4" /> Split Entire Track into 12-Second Shots
+                  </button>
+                  <button onClick={() => handleAddShot('cut')} className="px-4 py-2 rounded bg-zinc-800 hover:bg-zinc-700 text-sm flex items-center gap-2">
+                    <Plus className="w-4 h-4" /> Add Manual Shot
+                  </button>
+                </div>
+              </section>
+              <section className="space-y-3">
+                <div className="text-xs font-semibold uppercase tracking-wider text-zinc-400">Track Sections ({project.shots.length})</div>
+                <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
+                  {project.shots.map((shot) => (
+                    <div key={shot.id} className="rounded-lg border border-zinc-800 bg-zinc-900 p-3 space-y-2">
+                      <div className="flex items-center justify-between gap-3">
+                        <div>
+                          <div className="text-sm font-medium">#{shot.index} {shot.title}</div>
+                          <div className="text-xs text-zinc-500">{formatTime(shot.start_sec)} → {formatTime(shot.start_sec + shot.duration_sec)} · {shot.duration_sec.toFixed(2)}s</div>
+                        </div>
+                        <button onClick={() => { setActiveShotId(shot.id); setWorkspaceTab('shots'); }} className="px-2.5 py-1 rounded bg-zinc-800 hover:bg-zinc-700 text-xs">Open Shot</button>
+                      </div>
+                      {project.album_url && shot.use_album_slice ? (
+                        <audio controls preload="metadata" src={api.shotAudioPreviewUrl(project.id, shot.id)} className="w-full h-9" />
+                      ) : (
+                        <div className="rounded border border-dashed border-zinc-700 px-3 py-2 text-xs text-zinc-500">Soundtrack use is disabled for this shot.</div>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              </section>
+            </div>
+          </main>
+        )}
+
+        {workspaceTab === 'outputs' && (
+          <main className="flex-1 overflow-y-auto p-6">
+            <div className="mx-auto max-w-7xl space-y-5">
+              <div className="flex items-start justify-between gap-4">
+                <div>
+                  <h2 className="text-lg font-semibold flex items-center gap-2"><Film className="w-5 h-5 text-indigo-400" /> Outputs & Queue</h2>
+                  <p className="text-sm text-zinc-500">Every queued, running, completed, failed, cancelled, and approved take lives here.</p>
+                </div>
+                <div className="flex items-center gap-2 text-xs">
+                  <span className="rounded border border-zinc-700 bg-zinc-900 px-3 py-1.5">Queued: {status?.queue_depth || 0}</span>
+                  <button onClick={handleAssemble} className="px-3 py-1.5 rounded bg-indigo-600 hover:bg-indigo-500 font-medium flex items-center gap-1.5"><Film className="w-3.5 h-3.5" /> Assemble Approved</button>
+                </div>
+              </div>
+              {project.assembled_video_url && (
+                <section className="p-4 rounded-xl bg-emerald-950/30 border border-emerald-700/50 space-y-2">
+                  <div className="text-xs font-semibold text-emerald-300">Assembled Feature Master</div>
+                  <video controls src={project.assembled_video_url} className="w-full max-h-[32rem] rounded bg-black" />
+                </section>
+              )}
+              {project.shots.map((shot) => (
+                <section key={shot.id} className="rounded-xl border border-zinc-800 bg-zinc-900/50 p-4 space-y-3">
+                  <div className="flex items-center justify-between gap-3">
+                    <div>
+                      <div className="font-medium">#{shot.index} {shot.title}</div>
+                      <div className="text-xs text-zinc-500">{shot.takes.length} takes · shot status: {shot.status}</div>
+                    </div>
+                    <button onClick={() => { setActiveShotId(shot.id); setWorkspaceTab('shots'); }} className="px-2.5 py-1 rounded bg-zinc-800 hover:bg-zinc-700 text-xs">Edit Shot</button>
+                  </div>
+                  {shot.takes.length === 0 ? (
+                    <div className="rounded border border-dashed border-zinc-700 p-5 text-center text-xs text-zinc-500">No takes have been submitted for this shot.</div>
+                  ) : (
+                    <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
+                      {shot.takes.map((take, idx) => (
+                        <div key={take.id} className={`relative p-3 rounded-lg border bg-zinc-950 space-y-2 ${shot.approved_take_id === take.id ? 'border-emerald-500' : 'border-zinc-800'}`}>
+                          <div className="grid grid-cols-3 items-center gap-2 text-xs">
+                            <span className="truncate font-medium">Take {idx + 1}</span>
+                            <span className="text-center font-mono text-sm font-semibold tabular-nums text-amber-300">{take.status === 'running' ? formatElapsed(take.started_at, clockNow) : ''}</span>
+                            <span className={`text-right ${take.status === 'failed' ? 'text-rose-400' : 'text-zinc-400'}`}>{take.status}</span>
+                          </div>
+                          {take.video_url ? (
+                            <video controls src={take.video_url} className="w-full rounded bg-black max-h-64" />
+                          ) : (
+                            <div className="h-40 rounded bg-zinc-900 flex items-center justify-center px-3 text-center text-xs text-zinc-500">{take.error ? `Error: ${take.error}` : take.status}</div>
+                          )}
+                          {take.status === 'completed' && shot.approved_take_id !== take.id && (
+                            <div className="flex gap-1.5">
+                              <button onClick={() => handleApproveAndAdvance(take.id, 'continue', shot)} className="flex-1 py-1 rounded bg-amber-600/20 hover:bg-amber-600/30 border border-amber-500/40 text-amber-200 text-xs">Approve + Continue</button>
+                              <button onClick={() => handleApproveAndAdvance(take.id, 'cut', shot)} className="flex-1 py-1 rounded bg-emerald-600/20 hover:bg-emerald-600/30 border border-emerald-500/40 text-emerald-200 text-xs">Approve + Cut</button>
+                            </div>
+                          )}
+                          {take.status === 'failed' && (
+                            <button onClick={() => handleRetryShot(shot.id, shot.takes.length || 1)} className="w-full py-1 rounded bg-rose-500/20 hover:bg-rose-500/35 text-rose-200 border border-rose-500/40 text-xs flex items-center justify-center gap-1"><RotateCcw className="w-3 h-3" /> Retry Shot</button>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </section>
+              ))}
+            </div>
+          </main>
+        )}
+
+        {workspaceTab === 'settings' && (
+          <main className="flex-1 overflow-y-auto p-6">
+            <div className="mx-auto max-w-7xl space-y-5">
+              <div>
+                <h2 className="text-lg font-semibold flex items-center gap-2"><Sparkles className="w-5 h-5 text-violet-400" /> Project Settings</h2>
+                <p className="text-sm text-zinc-500">Shared creative direction, the LoRA library, and full-studio backup configuration.</p>
+              </div>
+              <div className="grid grid-cols-1 xl:grid-cols-3 gap-4 items-start">
+                <section className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-4 space-y-3">
+                  <div className="text-xs font-semibold uppercase tracking-wider text-zinc-400 flex items-center gap-1.5"><Sparkles className="w-3.5 h-3.5 text-violet-400" /> Project-Wide Prompt</div>
+                  <textarea rows={14} className="w-full resize-y bg-zinc-950 border border-zinc-800 focus:border-violet-500 rounded p-3 text-sm leading-6" placeholder="Shared vibe, visual language, era, cinematography, wardrobe, or style direction for every shot..." value={projectPromptInput} onChange={(e) => setProjectPromptInput(e.target.value)} />
+                  <p className="text-xs leading-5 text-zinc-500">Injected before every handwritten shot prompt and before H3 prompt refinement.</p>
+                  <button onClick={handleSaveHfSettings} className="w-full py-2 rounded bg-violet-600 hover:bg-violet-500 text-sm font-medium">Save Project Direction</button>
+                </section>
+
+                <section className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-4 space-y-3">
+                  <div className="text-xs font-semibold uppercase tracking-wider text-zinc-400 flex items-center gap-1.5"><Layers className="w-3.5 h-3.5 text-sky-400" /> LoRA Library</div>
+                  <p className="text-xs leading-5 text-zinc-500">Import from CivitAI, Hugging Face, or a direct safetensors URL. Vast credentials are used automatically.</p>
+                  <input className="w-full bg-zinc-950 border border-zinc-800 rounded px-3 py-2 text-xs" placeholder="CivitAI model page or safetensors URL" value={loraUrl} onChange={(e) => setLoraUrl(e.target.value)} />
+                  <div className="grid grid-cols-2 gap-2">
+                    <input className="bg-zinc-950 border border-zinc-800 rounded px-3 py-2 text-xs" placeholder="Common name (no spaces)" value={loraCommonName} onChange={(e) => setLoraCommonName(e.target.value.replace(/\s+/g, ''))} />
+                    <input className="bg-zinc-950 border border-zinc-800 rounded px-3 py-2 text-xs" placeholder="Mandatory keywords" value={loraMandatoryKeywords} onChange={(e) => setLoraMandatoryKeywords(e.target.value)} />
+                  </div>
+                  <button onClick={() => handleDownloadLora(false)} disabled={downloadingLora || !loraUrl.trim() || !loraCommonName.trim()} className="w-full py-2 rounded bg-sky-600 hover:bg-sky-500 disabled:opacity-40 text-sm font-medium">{downloadingLora ? 'Downloading…' : 'Download to Library'}</button>
+                  {loraImportStatus && <p className="text-xs text-emerald-400">{loraImportStatus}</p>}
+                  <div className="max-h-64 overflow-y-auto space-y-1 border-t border-zinc-800 pt-2">
+                    {(status?.lora_catalog || []).map((entry) => <div key={entry.filename} className="rounded bg-zinc-950 border border-zinc-800 px-2.5 py-2 text-xs"><div className="font-medium text-sky-200">{entry.common_name}</div><div className="truncate text-zinc-500" title={entry.mandatory_keywords}>{entry.mandatory_keywords || 'No mandatory keywords'}</div></div>)}
+                  </div>
+                </section>
+
+                <section className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-4 space-y-3">
+                  <div className="text-xs font-semibold uppercase tracking-wider text-zinc-400 flex items-center gap-1.5"><CloudUpload className="w-3.5 h-3.5 text-emerald-400" /> HF Full-Studio Backup</div>
+                  <p className="text-xs leading-5 text-zinc-500">Backs up every project, reference, soundtrack, rendered take, overlap artifact, and assembled output.</p>
+                  <div className="flex overflow-hidden rounded border border-zinc-800 bg-zinc-950 focus-within:border-emerald-500"><span className="flex items-center border-r border-zinc-800 bg-zinc-900 px-2 text-[11px] text-zinc-500">hf://buckets/</span><input className="min-w-0 flex-1 bg-transparent px-2 py-2 text-xs outline-none" placeholder="username/bucket" value={hfRepoInput} onChange={(e) => setHfRepoInput(shortBucketTarget(e.target.value))} /></div>
+                  <label className="flex items-center gap-2 text-xs text-zinc-300"><input type="checkbox" checked={hfSyncEnabled} onChange={(e) => setHfSyncEnabled(e.target.checked)} /> Auto-sync after completed generation batches</label>
+                  <div className="flex gap-2"><button onClick={handleSaveHfSettings} className="flex-1 py-2 rounded bg-zinc-800 hover:bg-zinc-700 text-xs">Save Backup Settings</button><button onClick={handleSyncHfNow} disabled={syncingHf || !hfRepoInput.trim()} className="flex-1 py-2 rounded bg-emerald-600/25 hover:bg-emerald-600/40 border border-emerald-500/40 text-emerald-200 text-xs">{syncingHf ? 'Syncing…' : 'Sync Everything Now'}</button></div>
+                  {project.last_hf_sync_status && <div className="text-xs text-zinc-400 break-words">{project.last_hf_sync_status}</div>}
+                </section>
+              </div>
+            </div>
+          </main>
+        )}
+        </>
       )}
 
       {/* Corner GPU Monitor */}

@@ -68,6 +68,7 @@ class Shot(BaseModel):
     audio_asset_ids: list[str] = Field(default_factory=list)
     use_album_slice: bool = True
     sections: ShotSections = Field(default_factory=ShotSections)
+    user_prompt: str = ""
     raw_prompt: str = ""
     yolo_batch_id: Optional[str] = None
     yolo_original_prompt: str = ""

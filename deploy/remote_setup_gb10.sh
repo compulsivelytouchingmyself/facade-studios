@@ -19,6 +19,19 @@ fi
 echo "[facade] Using Python: $($PY --version)"
 mkdir -p "$DATA_ROOT" /workspace/logs
 
+# The Windows installer transfers a compact source archive without .git.
+# Attach that working tree to GitHub so future `python3 -m manager update`
+# commands can perform safe fast-forward updates in place.
+if [[ ! -d "$STUDIO_DIR/.git" ]]; then
+  echo "[facade] Attaching Studio checkout to GitHub for managed updates..."
+  git -C "$STUDIO_DIR" init -b main
+  git -C "$STUDIO_DIR" remote add origin https://github.com/compulsivelytouchingmyself/facade-studios.git
+  git -C "$STUDIO_DIR" fetch origin main
+  git -C "$STUDIO_DIR" reset --mixed origin/main
+elif ! git -C "$STUDIO_DIR" remote get-url origin >/dev/null 2>&1; then
+  git -C "$STUDIO_DIR" remote add origin https://github.com/compulsivelytouchingmyself/facade-studios.git
+fi
+
 # 1. Backend Python dependencies (preserve existing PyTorch cu130!)
 "$PIP" install --no-cache-dir -r "$STUDIO_DIR/backend/requirements.txt"
 "$PIP" install --no-cache-dir comfy-kitchen || true

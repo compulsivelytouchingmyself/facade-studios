@@ -1,0 +1,349 @@
+"""Verbose update and process lifecycle commands for Facade Studios."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+from typing import Iterable
+
+
+ROOT = Path(__file__).resolve().parents[1]
+FRONTEND_DIR = ROOT / "frontend"
+BACKEND_DIR = ROOT / "backend"
+STATE_DIR = Path(os.environ.get("FACADE_MANAGER_STATE_DIR", ROOT / ".facade-manager"))
+LOG_DIR = Path(os.environ.get("FACADE_MANAGER_LOG_DIR", STATE_DIR / "logs"))
+BACKEND_PID = STATE_DIR / "backend.pid"
+FRONTEND_PID = STATE_DIR / "frontend.pid"
+
+
+class ManagerError(RuntimeError):
+    pass
+
+
+@dataclass
+class RunningState:
+    supervisor: bool = False
+    backend: bool = False
+    frontend: bool = False
+
+
+def announce(phase: str, message: str) -> None:
+    stamp = datetime.now().strftime("%H:%M:%S")
+    print(f"[{stamp}] [facade:{phase}] {message}", flush=True)
+
+
+def command_text(command: Iterable[str]) -> str:
+    return " ".join(str(part) for part in command)
+
+
+def run(command: list[str], *, cwd: Path = ROOT, check: bool = True, capture: bool = False) -> subprocess.CompletedProcess[str]:
+    announce("exec", f"{cwd}$ {command_text(command)}")
+    return subprocess.run(
+        command,
+        cwd=cwd,
+        check=check,
+        text=True,
+        stdout=subprocess.PIPE if capture else None,
+        stderr=subprocess.STDOUT if capture else None,
+    )
+
+
+def captured(command: list[str], *, cwd: Path = ROOT, check: bool = True) -> str:
+    result = run(command, cwd=cwd, check=check, capture=True)
+    if result.stdout:
+        print(result.stdout.rstrip(), flush=True)
+    return (result.stdout or "").strip()
+
+
+def require_checkout() -> None:
+    required = [ROOT / ".git", FRONTEND_DIR / "package.json", BACKEND_DIR / "app.py"]
+    missing = [str(path) for path in required if not path.exists()]
+    if missing:
+        raise ManagerError(
+            "This command must run from a Git source checkout. Missing: " + ", ".join(missing)
+            + ". Immutable container instances should be recreated from the latest image instead."
+        )
+
+
+def current_branch() -> str:
+    result = subprocess.run(
+        ["git", "branch", "--show-current"], cwd=ROOT, text=True, capture_output=True, check=True
+    )
+    return result.stdout.strip() or "main"
+
+
+def tracked_changes() -> str:
+    result = subprocess.run(
+        ["git", "status", "--porcelain", "--untracked-files=no"],
+        cwd=ROOT,
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+    return result.stdout.strip()
+
+
+def supervisor_available() -> bool:
+    if not shutil.which("supervisorctl"):
+        return False
+    result = subprocess.run(
+        ["supervisorctl", "status", "h3-studio"],
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+    )
+    return "h3-studio" in (result.stdout or "") and "no such process" not in (result.stdout or "").lower()
+
+
+def read_pid(path: Path) -> int | None:
+    try:
+        pid = int(path.read_text(encoding="utf-8").strip())
+        os.kill(pid, 0)
+        return pid
+    except (FileNotFoundError, ProcessLookupError, PermissionError, ValueError):
+        path.unlink(missing_ok=True)
+        return None
+
+
+def root_owned_processes() -> dict[int, str]:
+    """Find only Vite/uvicorn processes whose cwd or command points into this checkout."""
+    found: dict[int, str] = {}
+    proc_root = Path("/proc")
+    if not proc_root.is_dir():
+        return found
+    root_text = str(ROOT.resolve())
+    for entry in proc_root.iterdir():
+        if not entry.name.isdigit() or int(entry.name) == os.getpid():
+            continue
+        try:
+            command = (entry / "cmdline").read_bytes().replace(b"\0", b" ").decode("utf-8", "replace")
+            cwd = str((entry / "cwd").resolve())
+        except (FileNotFoundError, PermissionError, OSError):
+            continue
+        is_app = any(marker in command for marker in ("uvicorn app:app", "vite", "npm run dev", "npm run preview"))
+        belongs_here = cwd.startswith(root_text) or root_text in command
+        if is_app and belongs_here:
+            found[int(entry.name)] = command.strip()
+    return found
+
+
+def process_state() -> RunningState:
+    state = RunningState(supervisor=supervisor_available())
+    if state.supervisor:
+        output = subprocess.run(
+            ["supervisorctl", "status", "h3-studio"], text=True, capture_output=True
+        ).stdout
+        state.backend = "RUNNING" in output
+        return state
+    processes = root_owned_processes()
+    state.backend = bool(read_pid(BACKEND_PID)) or any("uvicorn app:app" in cmd for cmd in processes.values())
+    state.frontend = bool(read_pid(FRONTEND_PID)) or any("vite" in cmd for cmd in processes.values())
+    return state
+
+
+def terminate_pids(pids: set[int], label: str) -> None:
+    if not pids:
+        announce("stop", f"No separately running {label} process found.")
+        return
+    for pid in sorted(pids):
+        announce("stop", f"Sending TERM to {label} PID {pid}.")
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+    deadline = time.monotonic() + 12
+    remaining = set(pids)
+    while remaining and time.monotonic() < deadline:
+        remaining = {pid for pid in remaining if _pid_exists(pid)}
+        if remaining:
+            time.sleep(0.25)
+    for pid in sorted(remaining):
+        announce("stop", f"PID {pid} did not exit; sending KILL.")
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+
+def _pid_exists(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def stop_services() -> RunningState:
+    state = process_state()
+    if state.supervisor:
+        announce("stop", "Supervisor installation detected; stopping h3-studio (backend plus compiled frontend).")
+        run(["supervisorctl", "stop", "h3-studio"], check=False)
+        return state
+    processes = root_owned_processes()
+    backend_pids = {pid for pid, cmd in processes.items() if "uvicorn app:app" in cmd}
+    frontend_pids = {pid for pid, cmd in processes.items() if "vite" in cmd or "npm run dev" in cmd or "npm run preview" in cmd}
+    managed_backend = read_pid(BACKEND_PID)
+    managed_frontend = read_pid(FRONTEND_PID)
+    if managed_backend:
+        backend_pids.add(managed_backend)
+    if managed_frontend:
+        frontend_pids.add(managed_frontend)
+    terminate_pids(frontend_pids, "frontend")
+    terminate_pids(backend_pids, "backend")
+    BACKEND_PID.unlink(missing_ok=True)
+    FRONTEND_PID.unlink(missing_ok=True)
+    return state
+
+
+def install_and_build() -> None:
+    announce("backend", "Refreshing Python backend dependencies in the current environment.")
+    run([sys.executable, "-m", "pip", "install", "-r", str(BACKEND_DIR / "requirements.txt")])
+    announce("frontend", "Installing JavaScript dependencies from GitHub checkout.")
+    run(["npm", "install", "--no-audit", "--no-fund"], cwd=FRONTEND_DIR)
+    announce("frontend", "Building the production React interface.")
+    run(["npm", "run", "build"], cwd=FRONTEND_DIR)
+
+
+def start_unmanaged(*, separate_frontend: bool = False) -> None:
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
+    env = os.environ.copy()
+    backend_log = (LOG_DIR / "backend.log").open("ab", buffering=0)
+    announce("backend", f"Launching FastAPI on 0.0.0.0:7860; log: {LOG_DIR / 'backend.log'}")
+    backend = subprocess.Popen(
+        [sys.executable, "-m", "uvicorn", "app:app", "--host", "0.0.0.0", "--port", "7860"],
+        cwd=BACKEND_DIR,
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=backend_log,
+        stderr=subprocess.STDOUT,
+        start_new_session=True,
+    )
+    BACKEND_PID.write_text(f"{backend.pid}\n", encoding="utf-8")
+    if separate_frontend:
+        frontend_log = (LOG_DIR / "frontend.log").open("ab", buffering=0)
+        announce("frontend", f"Launching Vite development frontend on 0.0.0.0:5173; log: {LOG_DIR / 'frontend.log'}")
+        frontend = subprocess.Popen(
+            ["npm", "run", "dev", "--", "--host", "0.0.0.0", "--port", "5173"],
+            cwd=FRONTEND_DIR,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=frontend_log,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+        FRONTEND_PID.write_text(f"{frontend.pid}\n", encoding="utf-8")
+    else:
+        announce("frontend", "Production React build is served by FastAPI on the same port; no redundant frontend daemon is needed.")
+
+
+def start_services(previous: RunningState | None = None) -> None:
+    if supervisor_available() or (previous and previous.supervisor):
+        announce("backend", "Starting h3-studio through Supervisor.")
+        run(["supervisorctl", "start", "h3-studio"])
+        announce("frontend", "Compiled React frontend is now served by h3-studio on port 7860.")
+        return
+    separate_frontend = bool(previous and previous.frontend) or os.environ.get("FACADE_MANAGER_DEV_FRONTEND") == "1"
+    start_unmanaged(separate_frontend=separate_frontend)
+
+
+def wait_for_health(timeout: int = 90) -> None:
+    announce("health", "Waiting for http://127.0.0.1:7860/api/health ...")
+    deadline = time.monotonic() + timeout
+    last_error = "not ready"
+    while time.monotonic() < deadline:
+        try:
+            with urllib.request.urlopen("http://127.0.0.1:7860/api/health", timeout=3) as response:
+                payload = json.load(response)
+            with urllib.request.urlopen("http://127.0.0.1:7860/", timeout=3) as response:
+                frontend_html = response.read(4096).decode("utf-8", "replace")
+            if "Facade Studios" not in frontend_html and '<div id="root"></div>' not in frontend_html:
+                raise ValueError("backend is ready but the compiled frontend shell was not served")
+            announce("health", f"Backend and compiled frontend responded successfully: {json.dumps(payload, sort_keys=True)}")
+            return
+        except (OSError, ValueError, urllib.error.URLError) as exc:
+            last_error = str(exc)
+            time.sleep(1)
+    raise ManagerError(f"Studio did not become healthy within {timeout}s: {last_error}")
+
+
+def update(*, remote: str, branch: str | None, dry_run: bool) -> None:
+    require_checkout()
+    branch = branch or current_branch()
+    announce("update", f"Checkout: {ROOT}")
+    announce("update", f"Source: {remote}/{branch}")
+    dirty = tracked_changes()
+    if dirty:
+        raise ManagerError("Tracked files have local changes; commit or stash them before updating:\n" + dirty)
+    if dry_run:
+        announce("dry-run", "Would fetch GitHub, stop Facade/Vite, fast-forward, install dependencies, build React, relaunch, and health-check.")
+        return
+
+    announce("git", "Fetching the requested GitHub branch before downtime.")
+    run(["git", "fetch", remote, branch])
+    state = stop_services()
+    restarted = False
+    try:
+        announce("git", "Fast-forwarding the working checkout.")
+        run(["git", "merge", "--ff-only", f"{remote}/{branch}"])
+        install_and_build()
+        start_services(state)
+        restarted = True
+        wait_for_health()
+        revision = captured(["git", "rev-parse", "--short", "HEAD"])
+        announce("done", f"Facade Studios is updated to {revision} and running.")
+    finally:
+        if not restarted:
+            announce("recovery", "Update did not reach relaunch; attempting to bring the previous Studio service back.")
+            try:
+                start_services(state)
+            except Exception as exc:  # best-effort recovery with visible error
+                announce("recovery", f"Relaunch attempt failed: {exc}")
+
+
+def status() -> None:
+    state = process_state()
+    revision = "unknown"
+    if (ROOT / ".git").exists():
+        result = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=ROOT, text=True, capture_output=True)
+        revision = result.stdout.strip() or revision
+    announce("status", f"revision={revision} supervisor={state.supervisor} backend={state.backend} separate_frontend={state.frontend}")
+    if state.backend and not state.frontend:
+        announce("status", "Frontend mode: compiled React served by FastAPI.")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="python3 -m manager", description="Facade Studios lifecycle manager")
+    sub = parser.add_subparsers(dest="command", required=True)
+    update_parser = sub.add_parser("update", help="Stop, update from GitHub, rebuild, relaunch, and health-check")
+    update_parser.add_argument("--remote", default="origin")
+    update_parser.add_argument("--branch")
+    update_parser.add_argument("--dry-run", action="store_true")
+    sub.add_parser("status", help="Show the managed Studio process state")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    try:
+        if args.command == "update":
+            update(remote=args.remote, branch=args.branch, dry_run=args.dry_run)
+        elif args.command == "status":
+            status()
+        return 0
+    except (ManagerError, subprocess.CalledProcessError, OSError) as exc:
+        announce("error", str(exc))
+        return 1

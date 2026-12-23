@@ -65,6 +65,7 @@ export interface Shot {
   audio_asset_ids: string[];
   use_album_slice: boolean;
   sections: ShotSections;
+  user_prompt: string;
   raw_prompt: string;
   yolo_batch_id?: string;
   yolo_original_prompt?: string;

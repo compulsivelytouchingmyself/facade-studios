@@ -611,6 +611,12 @@ async def system_status():
     }
 
 
+@app.get("/api/health")
+def api_health():
+    """Fast process-readiness probe used by installers and the source updater."""
+    return {"status": "ok", "service": "facade-studios"}
+
+
 @app.get("/api/projects", response_model=list[Project])
 def list_projects():
     items: list[Project] = []

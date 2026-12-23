@@ -17,6 +17,8 @@ The repository is a public snapshot of the working GB10 studio. Model weights, r
 - Audio chunk playback at the shot level, reference-audio preservation instructions, and overlapping continuation.
 - Incremental Hugging Face bucket backup after generation batches, plus full-Studio **Sync Now** backup.
 - Persistent projects and a clickable running-job indicator.
+- Top-level Shot Studio, Track Splitting, Outputs & Queue, and Project Settings workspaces.
+- Multiline handwritten shot prompts and one complete editable refined H3 prompt document.
 
 ## Fast cloud install
 
@@ -104,6 +106,25 @@ curl -fsS http://127.0.0.1:7860/api/health
 ```
 
 Logs are written under `/workspace/logs/`.
+
+## Updating a source installation
+
+From the Facade Studios Git checkout, run:
+
+```bash
+python3 -m manager update
+```
+
+The manager prints every phase and command. It fetches the active branch from GitHub, stops the Supervisor-managed Studio or any checkout-owned Vite/FastAPI processes, fast-forwards without overwriting local tracked edits, refreshes Python and npm dependencies, rebuilds React, relaunches the Studio, and waits for the health endpoint. In production, the compiled React frontend is served by FastAPI on port 7860, so both halves relaunch together as `h3-studio`. ComfyUI and the prompt-rewriter remain resident while the interface updates.
+
+Useful checks:
+
+```bash
+python3 -m manager status
+python3 -m manager update --dry-run
+```
+
+The updater is for Git source installations. A running immutable container should be replaced with the latest `cr.hf.co/quantumbraid/facade-studios-gb10` image instead of modifying its filesystem in place.
 
 ## Agent workstation
 

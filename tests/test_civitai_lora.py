@@ -10,6 +10,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "backend"))
 
 import app  # noqa: E402
+from models import Shot  # noqa: E402
 
 
 class FakeResponse:
@@ -51,6 +52,13 @@ class FakeCivitaiClient:
 
 
 class CivitaiLoraTests(unittest.TestCase):
+    def test_older_shots_gain_empty_persisted_user_prompt(self):
+        shot = Shot(id="shot-old", index=1)
+        self.assertEqual(shot.user_prompt, "")
+
+    def test_health_probe_reports_backend_readiness(self):
+        self.assertEqual(app.api_health(), {"status": "ok", "service": "facade-studios"})
+
     def test_safe_filename_blocks_paths_and_normalizes_spaces(self):
         self.assertEqual(
             app._safe_lora_filename("../../My Cinematic LoRA.safetensors"),
