@@ -158,4 +158,15 @@ export const api = {
         mandatory_keywords: mandatoryKeywords,
       }),
     }),
+
+  updateLoraCatalog: (filename: string, commonName: string, mandatoryKeywords: string) =>
+    jsonFetch<{ status: string; filename: string; common_name: string; mandatory_keywords: string }>('/api/loras/catalog', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        filename,
+        common_name: commonName,
+        mandatory_keywords: mandatoryKeywords,
+      }),
+    }),
 };

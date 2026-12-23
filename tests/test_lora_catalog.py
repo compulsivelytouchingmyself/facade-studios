@@ -46,6 +46,41 @@ def test_common_name_rejects_invalid_values():
         raise AssertionError(f"Expected {name!r} to be rejected")
 
 
+def test_upsert_can_rename_existing_file_and_replace_persistent_prompt(tmp_path: Path):
+    catalog = tmp_path / "LORA_CATALOG.md"
+    upsert_catalog_entry(
+        catalog,
+        CatalogEntry("OldName", "h3_studio/style.safetensors", "old trigger"),
+    )
+
+    entries = upsert_catalog_entry(
+        catalog,
+        CatalogEntry("NewName", "h3_studio/style.safetensors", "exact persistent direction"),
+    )
+
+    assert resolve_common_name(entries, "OldName") is None
+    renamed = resolve_common_name(entries, "NewName")
+    assert renamed is not None
+    assert renamed.filename == "h3_studio/style.safetensors"
+    assert renamed.mandatory_keywords == "exact persistent direction"
+
+
+def test_rename_rejects_common_name_owned_by_another_file(tmp_path: Path):
+    catalog = tmp_path / "LORA_CATALOG.md"
+    upsert_catalog_entry(catalog, CatalogEntry("First", "h3_studio/first.safetensors", "one"))
+    upsert_catalog_entry(catalog, CatalogEntry("Second", "h3_studio/second.safetensors", "two"))
+
+    try:
+        upsert_catalog_entry(
+            catalog,
+            CatalogEntry("First", "h3_studio/second.safetensors", "replacement"),
+        )
+    except ValueError as exc:
+        assert "already assigned" in str(exc)
+    else:
+        raise AssertionError("Expected a common-name conflict")
+
+
 def test_yolo_directive_uses_last_separator_and_unknown_can_be_skipped():
     prompt, common_name = split_yolo_lora_directive("camera moves/////VelvetMotion")
     assert prompt == "camera moves"

@@ -51,6 +51,7 @@ from models import (
     Shot,
     ShotSections,
     TakeResult,
+    UpdateLoraCatalogRequest,
     UpdateProjectSettingsRequest,
     YoloRunRequest,
 )
@@ -95,10 +96,11 @@ def _catalog_entries() -> list[CatalogEntry]:
 
 
 def _with_lora_keywords(prompt: str, lora_names: list[str]) -> str:
+    """Prefix exact LoRA instructions after rewriting, at final render assembly."""
     keywords = mandatory_keywords_for_files(_catalog_entries(), lora_names)
     if not keywords:
         return prompt
-    return f"{prompt.strip()}\n\nMandatory Lora Keywords: {keywords}"
+    return f"Mandatory LoRA Keywords: {keywords}\n\n{prompt.strip()}"
 
 
 def _project_dir(project_id: str) -> Path:
@@ -247,6 +249,10 @@ async def _render_single_shot(project_id: str, shot_id: str) -> Optional[str]:
             aud_rels.append(stage_file_to_comfy_input(asset.path, f"{project_id}/refs"))
 
     prompt_text = enforce_exclusive_audio(prompt_text, len(aud_rels))
+    prompt_text = _with_lora_keywords(
+        prompt_text,
+        [lora.name for lora in shot.loras if lora.enabled],
+    )
 
     cont_rel: Optional[str] = None
     if shot.mode == "continue" and shot.parent_shot_id and shot.parent_take_id:
@@ -420,10 +426,7 @@ async def _run_yolo_batch(project_id: str, shot_ids: list[str], auto_assemble: b
             })
             try:
                 sections, compiled, _source = await rewrite_prompt(
-                    idea=_with_project_prompt(
-                        proj,
-                        _with_lora_keywords(idea, [lora.name for lora in shot.loras if lora.enabled]),
-                    ),
+                    idea=_with_project_prompt(proj, idea),
                     task="ref2av",
                     duration_sec=shot.duration_sec,
                     aspect_ratio=shot.aspect_ratio,
@@ -855,8 +858,8 @@ async def api_rewrite_prompt(req: RewritePromptRequest):
                 picture_paths.append(asset.path)
     sections, compiled, source = await rewrite_prompt(
         idea=(
-            _with_project_prompt(project, _with_lora_keywords(req.idea, req.lora_names))
-            if project else _with_lora_keywords(req.idea, req.lora_names)
+            _with_project_prompt(project, req.idea)
+            if project else req.idea
         ),
         task=req.task,
         duration_sec=req.duration_sec,
@@ -1331,6 +1334,33 @@ async def download_lora(req: DownloadLoraRequest):
         "source_kind": source_kind,
         "display_name": display_name or common_name,
         "already_present": already_present,
+    }
+
+
+@app.patch("/api/loras/catalog")
+def update_lora_catalog(req: UpdateLoraCatalogRequest):
+    """Edit human-facing LoRA metadata without renaming or moving its weights."""
+    entries = _catalog_entries()
+    current = next(
+        (entry for entry in entries if entry.filename.casefold() == req.filename.strip().casefold()),
+        None,
+    )
+    if current is None:
+        raise HTTPException(status_code=404, detail=f"LoRA catalog entry {req.filename!r} was not found.")
+    try:
+        common_name = validate_common_name(req.common_name)
+        updated_entries = upsert_catalog_entry(
+            LORA_CATALOG_PATH,
+            CatalogEntry(common_name, current.filename, req.mandatory_keywords),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    updated = next(entry for entry in updated_entries if entry.filename == current.filename)
+    return {
+        "status": "ok",
+        "filename": updated.filename,
+        "common_name": updated.common_name,
+        "mandatory_keywords": updated.mandatory_keywords,
     }
 
 

@@ -159,6 +159,12 @@ class DownloadLoraRequest(BaseModel):
     mandatory_keywords: str = ""
 
 
+class UpdateLoraCatalogRequest(BaseModel):
+    filename: str
+    common_name: str
+    mandatory_keywords: str = ""
+
+
 class YoloShotItem(BaseModel):
     title: Optional[str] = None
     idea: str

@@ -70,6 +70,10 @@ export default function App() {
   const [loraMandatoryKeywords, setLoraMandatoryKeywords] = useState('');
   const [loraImportStatus, setLoraImportStatus] = useState('');
   const [downloadingLora, setDownloadingLora] = useState(false);
+  const [editingLoraFilename, setEditingLoraFilename] = useState('');
+  const [editingLoraCommonName, setEditingLoraCommonName] = useState('');
+  const [editingLoraPersistentPrompt, setEditingLoraPersistentPrompt] = useState('');
+  const [savingLoraMetadata, setSavingLoraMetadata] = useState(false);
   const [selectedLoraToAdd, setSelectedLoraToAdd] = useState('');
   const [gpuHistory, setGpuHistory] = useState<number[]>([]);
   const [hfRepoInput, setHfRepoInput] = useState('');
@@ -450,6 +454,43 @@ export default function App() {
       loras: [...activeShot.loras, { name: loraName, strength: 1.0, enabled: true }],
     });
     setSelectedLoraToAdd('');
+  };
+
+  const beginEditingLora = (filename: string, commonName: string, persistentPrompt: string) => {
+    setEditingLoraFilename(filename);
+    setEditingLoraCommonName(commonName);
+    setEditingLoraPersistentPrompt(persistentPrompt);
+    setLoraImportStatus('');
+  };
+
+  const cancelEditingLora = () => {
+    setEditingLoraFilename('');
+    setEditingLoraCommonName('');
+    setEditingLoraPersistentPrompt('');
+  };
+
+  const handleSaveLoraMetadata = async () => {
+    if (!editingLoraFilename || !editingLoraCommonName.trim()) return;
+    if (!/^[A-Za-z0-9._-]+$/.test(editingLoraCommonName.trim())) {
+      setErrorMsg('LoRA common name can use letters, numbers, periods, underscores, and hyphens, but no spaces.');
+      return;
+    }
+    setSavingLoraMetadata(true);
+    setLoraImportStatus('');
+    try {
+      const updated = await api.updateLoraCatalog(
+        editingLoraFilename,
+        editingLoraCommonName.trim(),
+        editingLoraPersistentPrompt.trim(),
+      );
+      cancelEditingLora();
+      setLoraImportStatus(`Updated ${updated.common_name}. Its persistent prompt will be added after rewriting.`);
+      await refreshAll();
+    } catch (e: any) {
+      setErrorMsg(e.message);
+    } finally {
+      setSavingLoraMetadata(false);
+    }
   };
 
   const handleSaveHfSettings = async () => {
@@ -1614,8 +1655,30 @@ export default function App() {
                   </div>
                   <button onClick={() => handleDownloadLora(false)} disabled={downloadingLora || !loraUrl.trim() || !loraCommonName.trim()} className="w-full py-2 rounded bg-sky-600 hover:bg-sky-500 disabled:opacity-40 text-sm font-medium">{downloadingLora ? 'Downloading…' : 'Download to Library'}</button>
                   {loraImportStatus && <p className="text-xs text-emerald-400">{loraImportStatus}</p>}
-                  <div className="max-h-64 overflow-y-auto space-y-1 border-t border-zinc-800 pt-2">
-                    {(status?.lora_catalog || []).map((entry) => <div key={entry.filename} className="rounded bg-zinc-950 border border-zinc-800 px-2.5 py-2 text-xs"><div className="font-medium text-sky-200">{entry.common_name}</div><div className="truncate text-zinc-500" title={entry.mandatory_keywords}>{entry.mandatory_keywords || 'No mandatory keywords'}</div></div>)}
+                  <div className="max-h-96 overflow-y-auto space-y-1.5 border-t border-zinc-800 pt-2">
+                    {(status?.lora_catalog || []).map((entry) => editingLoraFilename === entry.filename ? (
+                      <div key={entry.filename} className="rounded-lg bg-zinc-950 border border-sky-500/50 p-3 space-y-2 text-xs">
+                        <label className="block space-y-1">
+                          <span className="text-zinc-400">Common name (no spaces)</span>
+                          <input className="w-full bg-zinc-900 border border-zinc-700 focus:border-sky-500 rounded px-2.5 py-2" value={editingLoraCommonName} onChange={(e) => setEditingLoraCommonName(e.target.value.replace(/\s+/g, ''))} />
+                        </label>
+                        <label className="block space-y-1">
+                          <span className="text-zinc-400">Persistent prompt / mandatory keywords</span>
+                          <textarea rows={4} className="w-full resize-y bg-zinc-900 border border-zinc-700 focus:border-sky-500 rounded px-2.5 py-2 leading-5" placeholder="Exact text placed at the top of the final video prompt" value={editingLoraPersistentPrompt} onChange={(e) => setEditingLoraPersistentPrompt(e.target.value)} />
+                        </label>
+                        <div className="rounded border border-violet-500/20 bg-violet-500/5 px-2.5 py-2 text-[11px] leading-4 text-violet-200">Rendered as <span className="font-mono">Mandatory LoRA Keywords: ...</span> at the top of the final prompt, after rewriting.</div>
+                        <div className="truncate font-mono text-[10px] text-zinc-600" title={entry.filename}>{entry.filename}</div>
+                        <div className="flex gap-2">
+                          <button onClick={handleSaveLoraMetadata} disabled={savingLoraMetadata || !editingLoraCommonName.trim()} className="flex-1 py-1.5 rounded bg-sky-600 hover:bg-sky-500 disabled:opacity-40 font-medium">{savingLoraMetadata ? 'Saving…' : 'Save Changes'}</button>
+                          <button onClick={cancelEditingLora} disabled={savingLoraMetadata} className="px-3 py-1.5 rounded bg-zinc-800 hover:bg-zinc-700">Cancel</button>
+                        </div>
+                      </div>
+                    ) : (
+                      <button key={entry.filename} type="button" onClick={() => beginEditingLora(entry.filename, entry.common_name, entry.mandatory_keywords)} className="w-full rounded bg-zinc-950 hover:bg-zinc-900 border border-zinc-800 hover:border-sky-500/50 px-2.5 py-2 text-left text-xs transition-colors">
+                        <div className="flex items-center justify-between gap-2"><span className="font-medium text-sky-200">{entry.common_name}</span><span className="text-[10px] text-zinc-600">Edit</span></div>
+                        <div className="truncate text-zinc-500 mt-0.5" title={entry.mandatory_keywords}>{entry.mandatory_keywords || 'No persistent prompt yet'}</div>
+                      </button>
+                    ))}
                   </div>
                 </section>
 
