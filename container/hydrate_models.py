@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import subprocess
 from pathlib import Path
 
 from huggingface_hub import hf_hub_download
@@ -12,6 +13,26 @@ WORKSPACE = Path(os.environ.get("FACADE_WORKSPACE", "/workspace/facade"))
 MODELS = WORKSPACE / "models"
 REWRITER = WORKSPACE / "rewriter-models"
 
+
+def select_text_encoder() -> str:
+    override = os.environ.get("H3_TEXT_ENCODER", "").strip()
+    if override:
+        return override if "/" in override else f"text_encoders/{override}"
+    try:
+        out = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=compute_cap", "--format=csv,noheader"],
+            text=True,
+            timeout=2.0,
+        ).strip()
+        cap = float(out.splitlines()[0].strip()) if out else 10.0
+    except Exception:
+        cap = 10.0
+    # Blackwell (sm_100+, incl. GB10 sm_121) supports native NVFP4; Hopper/Ada/Ampere (H200/H100/L40S/A100) use INT8 ConvRot.
+    if cap < 10.0:
+        return "text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors"
+    return "text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors"
+
+
 MODEL_FILES = [
     (
         "OliviaRossi/Minimax-H3-Sulphur3-10Erosmax-SingularityV2-TriPrism-TurboFusion",
@@ -20,7 +41,7 @@ MODEL_FILES = [
     ),
     (
         "Comfy-Org/MiniMax-H3",
-        "text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
+        select_text_encoder(),
         MODELS / "text_encoders",
     ),
     (

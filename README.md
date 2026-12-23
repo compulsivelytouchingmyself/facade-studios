@@ -22,7 +22,7 @@ The repository is a public snapshot of the working GB10 studio. Model weights, r
 
 ## Fast cloud install
 
-The included installer targets the same environment used by the working Studio: an NVIDIA GB10 / DGX Spark-class `aarch64` cloud instance based on Vast's PyTorch image, with `/venv/main`, `/workspace`, Supervisor, Git, curl, Node/npm through `/opt/nvm`, and SSH access.
+The included installer supports both **ARM64** (`aarch64`, e.g., NVIDIA GB10 / DGX Spark) and **x86_64 / x64** (`amd64`, e.g., H200, H100, B200, L40S, RTX 6000) cloud instances based on Vast's PyTorch image, with `/venv/main`, `/workspace`, Supervisor, Git, curl, Node/npm through `/opt/nvm`, and SSH access.
 
 Before launching it:
 
@@ -63,23 +63,22 @@ The installer packages only the application source and sends it over SSH. On the
 
 1. Installs the Python backend dependencies without replacing the image's existing CUDA-enabled PyTorch.
 2. Installs or reuses ComfyUI and the H3 custom nodes.
-3. Downloads the GB10-oriented H3 diffusion model, text encoder, video/audio VAEs, and spatial latent upscaler.
-4. Downloads the ARM64 CUDA llama.cpp runtime and the Q5 H3 Ref2VA prompt-rewriter model.
+3. Downloads the H3 diffusion model, architecture-appropriate text encoder (`nvfp4_awq` on Blackwell `sm_100+` / GB10; `int8_convrot` on Hopper/Ada/Ampere such as H200, H100, L40S, and A100; override with `H3_TEXT_ENCODER`), video/audio VAEs, and spatial latent upscaler.
+4. Auto-detects CPU architecture (`arm64` / `x64`) and CUDA major version (`12.8` / `13.5`) to download the matching CUDA `llama.cpp` runtime and the Q5 H3 Ref2VA prompt-rewriter model.
 5. Builds the React frontend.
-6. Registers the prompt rewriter, ComfyUI, and Facade backend as Supervisor services.
+6. Registers the prompt rewriter, ComfyUI (enabling `--highvram` automatically for unified-memory or `>= 64 GB` VRAM GPUs; override with `H3_COMFY_VRAM_FLAG`), and Facade backend as Supervisor services.
 7. Runs the Studio on remote port 7860 and opens a private local SSH tunnel to it.
 
 Large assets are cached under `/workspace`, so rerunning the installer reuses completed downloads. Application projects and renders live under `/workspace/h3_studio_data` unless `H3_DATA_ROOT` is changed.
 
-## GB10 container image
+## Container images (ARM64 & x86_64)
 
-Facade Studios also publishes an ARM64 image for NVIDIA GB10 / DGX Spark-class hosts:
+Facade Studios builds container images for both architectures using `container/Dockerfile.gb10` (auto-selecting the matching `llama.cpp` CUDA build via `TARGETARCH`):
 
-```text
-cr.hf.co/quantumbraid/facade-studios-gb10:latest
-```
+- **ARM64 (GB10 / DGX Spark):** `cr.hf.co/quantumbraid/facade-studios-gb10:latest`
+- **AMD64 / x86_64 (H200, H100, B200, L40S, RTX):** `cr.hf.co/quantumbraid/facade-studios-x64:latest`
 
-The image contains the Studio backend and compiled frontend, pinned ComfyUI and H3 custom nodes, the CUDA 13 ARM64 llama.cpp server, and the GB10 PyTorch/CUDA runtime. Model weights and projects live in a persistent `/workspace` volume. On first launch, the container downloads the exact H3 stack into that volume; subsequent launches reuse it.
+The image contains the Studio backend and compiled frontend, pinned ComfyUI and H3 custom nodes, the matching CUDA `llama.cpp` server, and the PyTorch/CUDA runtime. Model weights and projects live in a persistent `/workspace` volume. On first launch, the container downloads the H3 stack matched to the attached GPU (`nvfp4_awq` on Blackwell `sm_100+`, `int8_convrot` on H200/H100/Ada/Ampere); subsequent launches reuse it.
 
 ```bash
 export HF_TOKEN=hf_your_read_token

@@ -36,7 +36,7 @@ for source_file in "${required_comfy_sources[@]}"; do
 done
 
 if [[ "${FACADE_SKIP_MODEL_DOWNLOAD:-0}" != "1" ]]; then
-  echo "[facade] Hydrating GB10 model volume. Existing files are reused."
+  echo "[facade] Hydrating model volume ($(uname -m)). Existing files are reused."
   python /opt/facade-studios/container/hydrate_models.py
 fi
 
@@ -64,7 +64,17 @@ export LD_LIBRARY_PATH="/opt/h3-rewriter${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
   >"$FACADE_WORKSPACE/logs/prompt-rewriter.log" 2>&1 &
 LLAMA_PID=$!
 
-python "$COMFY_DIR/main.py" --listen 127.0.0.1 --port 8188 --highvram --disable-auto-launch \
+if [[ -z "${H3_COMFY_VRAM_FLAG+x}" ]]; then
+  gpu_mem_raw="$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits 2>/dev/null | head -n1 || echo '')"
+  if [[ "$gpu_mem_raw" =~ ^[0-9]+$ ]] && [[ "$gpu_mem_raw" -lt 64000 ]]; then
+    H3_COMFY_VRAM_FLAG=""
+  else
+    H3_COMFY_VRAM_FLAG="--highvram"
+  fi
+fi
+
+# shellcheck disable=SC2086
+python "$COMFY_DIR/main.py" --listen 127.0.0.1 --port 8188 ${H3_COMFY_VRAM_FLAG} --disable-auto-launch \
   >"$FACADE_WORKSPACE/logs/comfyui.log" 2>&1 &
 COMFY_PID=$!
 

@@ -18,6 +18,8 @@ ARG H3_AUDIO_REV=6e71cd62cdf9f83c4617049ad8140d123de0314b
 ARG H3_PROMPT_BUILDER_REV=22e719fe89336c628383363182a4da3cb58d4f9b
 ARG RGTHREE_REV=274be266c91a00b99123230ba6b7cba210e48fd5
 ARG LLAMA_RELEASE=b13572
+ARG TARGETARCH
+ARG LLAMA_CUDA_VERSION=13.5
 
 ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONUNBUFFERED=1 \
@@ -56,9 +58,14 @@ RUN set -eux; \
     find /opt/ComfyUI /opt/ComfyUI/custom_nodes -type d -name .git -prune -exec rm -rf {} +
 
 RUN set -eux; \
+    case "${TARGETARCH:-$(dpkg --print-architecture)}" in \
+      arm64|aarch64) LLAMA_ARCH="arm64" ;; \
+      amd64|x86_64)  LLAMA_ARCH="x64" ;; \
+      *) echo "Unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 1 ;; \
+    esac; \
     mkdir -p /opt/h3-rewriter; \
     curl -fL --retry 5 --retry-delay 3 \
-      "https://github.com/ggml-org/llama.cpp/releases/download/${LLAMA_RELEASE}/llama-${LLAMA_RELEASE}-bin-ubuntu-cuda-13.5-arm64.tar.gz" \
+      "https://github.com/ggml-org/llama.cpp/releases/download/${LLAMA_RELEASE}/llama-${LLAMA_RELEASE}-bin-ubuntu-cuda-${LLAMA_CUDA_VERSION}-${LLAMA_ARCH}.tar.gz" \
       -o /tmp/llama.tar.gz; \
     tar -xzf /tmp/llama.tar.gz -C /tmp; \
     cp -a "/tmp/llama-${LLAMA_RELEASE}/." /opt/h3-rewriter/; \

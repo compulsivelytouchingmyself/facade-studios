@@ -657,7 +657,7 @@ export default function App() {
           <Clapperboard className="w-5 h-5 text-sky-400" />
           <span className="font-semibold tracking-tight">Facade Studios</span>
           <span className="text-xs px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
-            GB10 Unified Memory
+            {status?.gpu?.name || 'CUDA Studio'}
           </span>
           <select
             className="bg-zinc-900 border border-zinc-700 rounded px-2.5 py-1 text-sm"

@@ -1,4 +1,4 @@
-"""Headless ComfyUI API client and MiniMax-H3 graph builder for GB10."""
+"""Headless ComfyUI API client and MiniMax-H3 graph builder (ARM64 & x86_64)."""
 
 from __future__ import annotations
 
@@ -19,6 +19,52 @@ COMFY_URL = os.environ.get("H3_COMFY_URL", "http://127.0.0.1:8188").rstrip("/")
 COMFY_DIR = Path(os.environ.get("H3_COMFY_DIR", "/workspace/ComfyUI")).expanduser()
 COMFY_INPUT_DIR = COMFY_DIR / "input"
 COMFY_OUTPUT_DIR = COMFY_DIR / "output"
+TEXT_ENCODER_NVFP4 = "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors"
+TEXT_ENCODER_INT8 = "qwen3vl_32b_minimax_h3_int8_convrot.safetensors"
+TEXT_ENCODER_BF16 = "qwen3vl_32b_minimax_h3_bf16.safetensors"
+
+
+def _detect_gpu_compute_cap() -> Optional[float]:
+    try:
+        out = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=compute_cap", "--format=csv,noheader"],
+            text=True,
+            timeout=2.0,
+        ).strip()
+        if out:
+            return float(out.splitlines()[0].strip())
+    except Exception:
+        return None
+    return None
+
+
+def resolve_text_encoder_name(
+    *,
+    env_override: Optional[str] = None,
+    comfy_dir: Optional[Path] = None,
+    compute_cap: Optional[float] = None,
+) -> str:
+    """Pick the best MiniMax-H3 Qwen3-VL text encoder for this GPU architecture.
+
+    Blackwell (sm_100+, including GB10 sm_121) uses native NVFP4 AWQ.
+    Pre-Blackwell GPUs (H200/H100 sm_90, L40S/4090 sm_89, A100 sm_80) prefer INT8 ConvRot.
+    """
+    override = (os.environ.get("H3_TEXT_ENCODER", "") if env_override is None else env_override).strip()
+    if override:
+        return Path(override).name
+
+    te_dir = (comfy_dir or COMFY_DIR) / "models" / "text_encoders"
+    cap = _detect_gpu_compute_cap() if compute_cap is None else compute_cap
+    if cap is not None and cap < 10.0:
+        preferred = [TEXT_ENCODER_INT8, TEXT_ENCODER_BF16, TEXT_ENCODER_NVFP4]
+    else:
+        preferred = [TEXT_ENCODER_NVFP4, TEXT_ENCODER_INT8, TEXT_ENCODER_BF16]
+
+    if te_dir.is_dir():
+        for name in preferred:
+            if (te_dir / name).is_file():
+                return name
+    return preferred[0]
 
 
 def h3_frame_count(seconds: float, fps: int = 24) -> int:
@@ -166,10 +212,10 @@ def build_h3_workflow_graph(
         g[key] = {"class_type": class_type, "inputs": inputs}
         return key
 
-    # 1. Core model loaders (pinned in GB10 unified memory via --highvram)
+    # 1. Core model loaders (pinned in VRAM when --highvram is enabled)
     unet_node = add("UNETLoader", {"unet_name": model_name, "weight_dtype": "default"})
     clip_node = add("CLIPLoader", {
-        "clip_name": "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
+        "clip_name": resolve_text_encoder_name(),
         "type": "minimax",
         "device": "default",
     })

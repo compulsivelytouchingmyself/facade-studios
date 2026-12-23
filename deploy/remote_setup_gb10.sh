@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-# GB10 (aarch64 + sm_121) setup for Facade Studios + headless ComfyUI
+# Multi-arch (ARM64 GB10/DGX Spark & x86_64 H200/H100/B200/RTX) setup for Facade Studios + headless ComfyUI
 STUDIO_DIR="${H3_STUDIO_DIR:-/workspace/h3-studio}"
 COMFY_DIR="${H3_COMFY_DIR:-/workspace/ComfyUI}"
 DATA_ROOT="${H3_DATA_ROOT:-/workspace/h3_studio_data}"
@@ -9,6 +9,49 @@ REWRITER_DIR="${H3_REWRITER_DIR:-/workspace/h3-rewriter}"
 VENV="/venv/main"
 PY="$VENV/bin/python"
 PIP="$VENV/bin/pip"
+
+ARCH="$(uname -m)"
+case "$ARCH" in
+  aarch64|arm64) LLAMA_ARCH="arm64" ;;
+  x86_64|amd64)  LLAMA_ARCH="x64" ;;
+  *) echo "[facade] Unsupported CPU architecture: $ARCH" >&2; exit 1 ;;
+esac
+
+# Detect CUDA major version (default 13 on arm64, 12 on x64 if undetectable)
+CUDA_MAJOR=""
+if command -v nvcc >/dev/null 2>&1; then
+  CUDA_MAJOR="$(nvcc --version | sed -n 's/.*release \([0-9]*\)\..*/\1/p' | head -n1)"
+fi
+if [[ -z "$CUDA_MAJOR" ]] && command -v nvidia-smi >/dev/null 2>&1; then
+  CUDA_MAJOR="$(nvidia-smi | sed -n 's/.*CUDA Version: \([0-9]*\)\..*/\1/p' | head -n1)"
+fi
+if [[ "$LLAMA_ARCH" == "arm64" ]]; then
+  LLAMA_CUDA="13.5"
+elif [[ "${CUDA_MAJOR:-0}" -ge 13 ]]; then
+  LLAMA_CUDA="13.5"
+else
+  LLAMA_CUDA="12.8"
+fi
+
+GPU_NAME="$(nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | head -n1 || echo 'CUDA GPU')"
+GPU_CAP="$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | head -n1 || echo '10.0')"
+GPU_MEM_RAW="$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits 2>/dev/null | head -n1 || echo '')"
+if [[ -z "${H3_TEXT_ENCODER:-}" ]]; then
+  if awk "BEGIN { exit !(${GPU_CAP:-10.0} < 10.0) }"; then
+    H3_TEXT_ENCODER="qwen3vl_32b_minimax_h3_int8_convrot.safetensors"
+  else
+    H3_TEXT_ENCODER="qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors"
+  fi
+fi
+if [[ -z "${H3_COMFY_VRAM_FLAG+x}" ]]; then
+  if [[ "$GPU_MEM_RAW" =~ ^[0-9]+$ ]] && [[ "$GPU_MEM_RAW" -lt 64000 ]]; then
+    H3_COMFY_VRAM_FLAG=""
+  else
+    # Unified memory (GB10 reports N/A) and >=64GB GPUs (H200/H100/B200/RTX 6000) keep models pinned in VRAM
+    H3_COMFY_VRAM_FLAG="--highvram"
+  fi
+fi
+echo "[facade] Arch=$ARCH ($LLAMA_ARCH) CUDA=$LLAMA_CUDA GPU='$GPU_NAME' sm=${GPU_CAP} text_encoder=$H3_TEXT_ENCODER vram_flag='${H3_COMFY_VRAM_FLAG}'"
 
 if [[ -f /opt/supervisor-scripts/utils/environment.sh ]]; then
   # Vast injects HF credentials here without placing them in this repository.
@@ -66,20 +109,21 @@ clone_node "https://github.com/T8mars/comfyui-minimax-h3-audio-T8.git" "comfyui-
 clone_node "https://github.com/Adudeguyman/ComfyUI-Fantastic-MiniMaxH3-PromptBuilder.git" "ComfyUI-Fantastic-MiniMaxH3-PromptBuilder"
 clone_node "https://github.com/rgthree/rgthree-comfy.git" "rgthree-comfy"
 
-# 3. Download exact GB10-optimized H3 models (skip if already present to save bandwidth)
+# 3. Download arch/GPU-appropriate H3 models (skip if already present to save bandwidth)
 echo "[facade] Verifying / downloading exact H3 models..."
-"$PY" - "$COMFY_DIR" <<'PY'
+"$PY" - "$COMFY_DIR" "$H3_TEXT_ENCODER" <<'PY'
 import sys
 from pathlib import Path
 from huggingface_hub import hf_hub_download
 
 comfy = Path(sys.argv[1])
+text_encoder = sys.argv[2]
 models = [
     ("OliviaRossi/Minimax-H3-Sulphur3-10Erosmax-SingularityV2-TriPrism-TurboFusion",
      "Sulphur3_10ErosMax_SingularityV2_TriPRISM_TurboFusion_realism_int8_convrot.safetensors",
      comfy / "models" / "diffusion_models"),
     ("Comfy-Org/MiniMax-H3",
-     "text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
+     f"text_encoders/{text_encoder}",
      comfy / "models" / "text_encoders"),
     ("Kijai/MiniMax-H3-experimental",
      "minimax_h3_video_vae_int8_convrot.safetensors",
@@ -107,15 +151,15 @@ PY
 
 # 4. Install the local multimodal prompt upscaler used by the live Studio.
 #    The language model is intentionally kept outside git and downloaded on-box.
-LLAMA_RELEASE="b13572"
-LLAMA_ARCHIVE="llama-${LLAMA_RELEASE}-bin-ubuntu-cuda-13.5-arm64.tar.gz"
+LLAMA_RELEASE="${LLAMA_RELEASE:-b13572}"
+LLAMA_ARCHIVE="${LLAMA_ARCHIVE:-llama-${LLAMA_RELEASE}-bin-ubuntu-cuda-${LLAMA_CUDA}-${LLAMA_ARCH}.tar.gz}"
 LLAMA_PARENT="$REWRITER_DIR/runtime/$LLAMA_RELEASE"
 LLAMA_DIR="$LLAMA_PARENT/llama-$LLAMA_RELEASE"
 MODEL_DIR="$REWRITER_DIR/models"
 mkdir -p "$LLAMA_PARENT" "$MODEL_DIR"
 
 if [[ ! -x "$LLAMA_DIR/llama-server" ]]; then
-  echo "[facade] Downloading llama.cpp ARM64 CUDA runtime..."
+  echo "[facade] Downloading llama.cpp ${LLAMA_ARCH} CUDA ${LLAMA_CUDA} runtime (${LLAMA_ARCHIVE})..."
   curl -fL --retry 5 --retry-delay 3 \
     "https://github.com/ggml-org/llama.cpp/releases/download/$LLAMA_RELEASE/$LLAMA_ARCHIVE" \
     -o "$REWRITER_DIR/runtime/$LLAMA_ARCHIVE"
@@ -156,11 +200,11 @@ cd "$STUDIO_DIR/frontend"
 npm install --no-audit --no-fund
 npm run build
 
-# 6. Register supervisor services (GB10 unified memory: --highvram, no unload)
+# 6. Register supervisor services (auto --highvram for >=64GB & unified-memory GPUs)
 cat > /etc/supervisor/conf.d/h3-studio.conf <<EOF
 [program:comfyui-h3]
 directory=$COMFY_DIR
-command=$PY main.py --listen 127.0.0.1 --port 8188 --highvram --disable-auto-launch
+command=$PY main.py --listen 127.0.0.1 --port 8188 ${H3_COMFY_VRAM_FLAG} --disable-auto-launch
 autostart=true
 autorestart=true
 stdout_logfile=/workspace/logs/comfyui-h3.log
@@ -174,7 +218,7 @@ autostart=true
 autorestart=true
 stdout_logfile=/workspace/logs/h3-studio.log
 stderr_logfile=/workspace/logs/h3-studio.err.log
-environment=PYTHONUNBUFFERED="1",H3_COMFY_DIR="$COMFY_DIR",H3_DATA_ROOT="$DATA_ROOT",H3_COMFY_URL="http://127.0.0.1:8188",H3_LLM_BASE_URL="http://127.0.0.1:8001/v1",H3_LLM_MODEL="h3-ref2va-rewriter"
+environment=PYTHONUNBUFFERED="1",H3_COMFY_DIR="$COMFY_DIR",H3_DATA_ROOT="$DATA_ROOT",H3_COMFY_URL="http://127.0.0.1:8188",H3_LLM_BASE_URL="http://127.0.0.1:8001/v1",H3_LLM_MODEL="h3-ref2va-rewriter",H3_TEXT_ENCODER="$H3_TEXT_ENCODER"
 EOF
 
 cat > /etc/supervisor/conf.d/h3-prompt-rewriter.conf <<EOF
