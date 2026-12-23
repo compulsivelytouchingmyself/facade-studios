@@ -281,20 +281,23 @@ async def _render_single_shot(project_id: str, shot_id: str) -> Optional[str]:
         pass
 
     first_completed_id: Optional[str] = None
+    initial_approved_take_id = shot.approved_take_id
     for take in shot.takes:
-        # Check if user already approved a winning take for this shot
+        # Cancel remaining queued takes only if the user approved a take during this run
         latest_proj = load_project(project_id)
         latest_shot = next((s for s in latest_proj.shots if s.id == shot_id), None)
-        if shot_id in cancelled_shots or (latest_shot and latest_shot.approved_take_id):
+        approved_now = latest_shot.approved_take_id if latest_shot else None
+        if shot_id in cancelled_shots or (approved_now and approved_now != initial_approved_take_id):
             for rem in latest_shot.takes if latest_shot else shot.takes:
                 if rem.status in ("queued", "running"):
                     rem.status = "cancelled"
                     rem.error = "Cancelled: winning take already approved"
             save_project(latest_proj)
-            return latest_shot.approved_take_id if latest_shot else first_completed_id
+            return approved_now or first_completed_id
 
-        if take.status == "completed":
-            first_completed_id = first_completed_id or take.id
+        if take.status != "queued":
+            if take.status == "completed":
+                first_completed_id = first_completed_id or take.id
             continue
 
         take.status = "running"
@@ -363,9 +366,12 @@ async def _render_single_shot(project_id: str, shot_id: str) -> Optional[str]:
             shot = latest_shot
         save_project(proj)
 
-    if shot_id not in cancelled_shots and not shot.approved_take_id:
-        any_ok = any(t.status == "completed" for t in shot.takes)
-        shot.status = "ready" if any_ok else "failed"
+    if shot_id not in cancelled_shots:
+        if shot.approved_take_id:
+            shot.status = "approved"
+        else:
+            any_ok = any(t.status == "completed" for t in shot.takes)
+            shot.status = "ready" if any_ok else "failed"
         save_project(proj)
     return shot.approved_take_id or first_completed_id
 
@@ -886,9 +892,9 @@ async def queue_shot_render(project_id: str, shot_id: str, req: RenderShotReques
     base_seed = req.base_seed if req.base_seed is not None else random.randint(1, 2**31 - 1)
     is_yolo_shot = bool(shot.yolo_batch_id) or any(t.id.startswith("yolo-") for t in shot.takes)
     if is_yolo_shot:
-        shot.takes = [
+        shot.takes.append(
             TakeResult(id=f"yolo-{uuid.uuid4().hex[:6]}", seed=base_seed, status="queued")
-        ]
+        )
         shot.approved_take_id = None
         shot.status = "rendering"
 
@@ -922,10 +928,15 @@ async def queue_shot_render(project_id: str, shot_id: str, req: RenderShotReques
         return proj
 
     n = max(1, min(8, int(req.num_takes)))
-    shot.takes = [
-        TakeResult(id=f"take-{i + 1}-{uuid.uuid4().hex[:6]}", seed=base_seed + i * 1000, status="queued")
+    start_idx = len(shot.takes)
+    shot.takes.extend(
+        TakeResult(
+            id=f"take-{start_idx + i + 1}-{uuid.uuid4().hex[:6]}",
+            seed=base_seed + i * 1000,
+            status="queued",
+        )
         for i in range(n)
-    ]
+    )
     shot.status = "rendering"
     save_project(proj)
     await render_queue.put({"kind": "normal", "project_id": project_id, "shot_id": shot_id})

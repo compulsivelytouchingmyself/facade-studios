@@ -811,7 +811,7 @@ export default function App() {
                           role="button"
                           onClick={(e) => {
                             e.stopPropagation();
-                            handleRetryShot(s.id, s.takes.length || 1);
+                            handleRetryShot(s.id, project.takes_per_render || 1);
                           }}
                           className="px-1.5 py-0.5 rounded bg-rose-500/20 hover:bg-rose-500/35 text-rose-200 border border-rose-500/40 text-[10px] inline-flex items-center gap-1 cursor-pointer"
                           title="Retry this failed shot"
@@ -1055,7 +1055,7 @@ export default function App() {
                       onClick={handleRenderTakes}
                       className="px-3.5 py-1.5 rounded bg-sky-600 hover:bg-sky-500 text-xs font-semibold flex items-center gap-1.5"
                     >
-                      <Play className="w-3.5 h-3.5" /> Render {project.takes_per_render} {project.takes_per_render === 1 ? 'Take' : 'Takes'}
+                      <Play className="w-3.5 h-3.5" /> {activeShot.takes.length > 0 ? `Render +${project.takes_per_render} More ${project.takes_per_render === 1 ? 'Take' : 'Takes'}` : `Render ${project.takes_per_render} ${project.takes_per_render === 1 ? 'Take' : 'Takes'}`}
                     </button>
                   </div>
 
@@ -1256,7 +1256,7 @@ export default function App() {
                             </span>
                             {take.status === 'failed' && (
                               <button
-                                onClick={() => handleRetryShot(activeShot!.id, activeShot!.takes.length || 1)}
+                                onClick={() => handleRetryShot(activeShot!.id, 1)}
                                 className="px-1.5 py-0.5 rounded bg-rose-500/20 hover:bg-rose-500/35 text-rose-200 border border-rose-500/40 text-[10px] inline-flex items-center gap-1"
                               >
                                 <RotateCcw className="w-2.5 h-2.5" /> Retry
@@ -1618,7 +1618,7 @@ export default function App() {
                             </div>
                           )}
                           {take.status === 'failed' && (
-                            <button onClick={() => handleRetryShot(shot.id, shot.takes.length || 1)} className="w-full py-1 rounded bg-rose-500/20 hover:bg-rose-500/35 text-rose-200 border border-rose-500/40 text-xs flex items-center justify-center gap-1"><RotateCcw className="w-3 h-3" /> Retry Shot</button>
+                            <button onClick={() => handleRetryShot(shot.id, 1)} className="w-full py-1 rounded bg-rose-500/20 hover:bg-rose-500/35 text-rose-200 border border-rose-500/40 text-xs flex items-center justify-center gap-1"><RotateCcw className="w-3 h-3" /> Retry Take</button>
                           )}
                         </div>
                       ))}
