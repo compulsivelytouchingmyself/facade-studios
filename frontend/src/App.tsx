@@ -40,6 +40,26 @@ function formatElapsed(startedAt?: string, now = Date.now()): string {
   return `${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}`;
 }
 
+function formatDurationMs(durationMs?: number): string {
+  if (!durationMs || durationMs <= 0) return '';
+  const totalSec = Math.round(durationMs / 1000);
+  const minutes = Math.floor(totalSec / 60);
+  const seconds = totalSec % 60;
+  return `${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}`;
+}
+
+function shotTotalDurationMs(shot: Shot, now = Date.now()): number {
+  let total = 0;
+  for (const take of shot.takes) {
+    if (take.duration_ms && take.duration_ms > 0) {
+      total += take.duration_ms;
+    } else if (take.status === 'running' && take.started_at) {
+      total += Math.max(0, now - Date.parse(take.started_at));
+    }
+  }
+  return total;
+}
+
 function refinedPromptForShot(shot: Shot): string {
   if (shot.raw_prompt.trim()) return shot.raw_prompt;
   const sections: Array<[string, string]> = [
@@ -1247,8 +1267,8 @@ export default function App() {
                       >
                         <div className="grid grid-cols-3 items-center gap-2 text-xs">
                           <span className="truncate font-medium" title={`seed ${take.seed}`}>Take {idx + 1} (seed {take.seed})</span>
-                          <span className="text-center font-mono text-sm font-semibold tabular-nums text-amber-300">
-                            {take.status === 'running' ? formatElapsed(take.started_at, clockNow) : ''}
+                          <span className={`text-center font-mono text-sm font-semibold tabular-nums ${take.status === 'running' ? 'text-amber-300' : 'text-zinc-300'}`}>
+                            {take.status === 'running' ? formatElapsed(take.started_at, clockNow) : formatDurationMs(take.duration_ms)}
                           </span>
                           <span className="flex items-center justify-end gap-1.5 text-zinc-400">
                             <span className={take.status === 'failed' ? 'text-rose-400' : ''}>
@@ -1586,12 +1606,17 @@ export default function App() {
                   <video controls src={project.assembled_video_url} className="w-full max-h-[32rem] rounded bg-black" />
                 </section>
               )}
-              {project.shots.map((shot) => (
+              {project.shots.map((shot) => {
+                const totalMs = shotTotalDurationMs(shot, clockNow);
+                return (
                 <section key={shot.id} className="rounded-xl border border-zinc-800 bg-zinc-900/50 p-4 space-y-3">
                   <div className="flex items-center justify-between gap-3">
                     <div>
                       <div className="font-medium">#{shot.index} {shot.title}</div>
-                      <div className="text-xs text-zinc-500">{shot.takes.length} takes · shot status: {shot.status}</div>
+                      <div className="text-xs text-zinc-500">
+                        {shot.takes.length} takes · shot status: {shot.status}
+                        {totalMs > 0 ? <span className="ml-2 font-mono text-zinc-300">· Total: {formatDurationMs(totalMs)}</span> : null}
+                      </div>
                     </div>
                     <button onClick={() => { setActiveShotId(shot.id); setWorkspaceTab('shots'); }} className="px-2.5 py-1 rounded bg-zinc-800 hover:bg-zinc-700 text-xs">Edit Shot</button>
                   </div>
@@ -1603,7 +1628,9 @@ export default function App() {
                         <div key={take.id} className={`relative p-3 rounded-lg border bg-zinc-950 space-y-2 ${shot.approved_take_id === take.id ? 'border-emerald-500' : 'border-zinc-800'}`}>
                           <div className="grid grid-cols-3 items-center gap-2 text-xs">
                             <span className="truncate font-medium">Take {idx + 1}</span>
-                            <span className="text-center font-mono text-sm font-semibold tabular-nums text-amber-300">{take.status === 'running' ? formatElapsed(take.started_at, clockNow) : ''}</span>
+                            <span className={`text-center font-mono text-sm font-semibold tabular-nums ${take.status === 'running' ? 'text-amber-300' : 'text-zinc-300'}`}>
+                              {take.status === 'running' ? formatElapsed(take.started_at, clockNow) : formatDurationMs(take.duration_ms)}
+                            </span>
                             <span className={`text-right ${take.status === 'failed' ? 'text-rose-400' : 'text-zinc-400'}`}>{take.status}</span>
                           </div>
                           {take.video_url ? (
@@ -1625,7 +1652,8 @@ export default function App() {
                     </div>
                   )}
                 </section>
-              ))}
+                );
+              })}
             </div>
           </main>
         )}

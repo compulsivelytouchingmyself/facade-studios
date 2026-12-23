@@ -282,8 +282,14 @@ async def _render_single_shot(project_id: str, shot_id: str) -> Optional[str]:
 
     first_completed_id: Optional[str] = None
     initial_approved_take_id = shot.approved_take_id
-    for take in shot.takes:
-        # Cancel remaining queued takes only if the user approved a take during this run
+    target_take_ids = [t.id for t in shot.takes if t.status == "queued"]
+    for t in shot.takes:
+        if t.status == "completed":
+            first_completed_id = first_completed_id or t.id
+
+    for take_id in target_take_ids:
+        # Re-read the latest project state before each take so we never mutate
+        # a detached TakeResult from an earlier Pydantic load.
         latest_proj = load_project(project_id)
         latest_shot = next((s for s in latest_proj.shots if s.id == shot_id), None)
         approved_now = latest_shot.approved_take_id if latest_shot else None
@@ -295,9 +301,13 @@ async def _render_single_shot(project_id: str, shot_id: str) -> Optional[str]:
             save_project(latest_proj)
             return approved_now or first_completed_id
 
-        if take.status != "queued":
-            if take.status == "completed":
-                first_completed_id = first_completed_id or take.id
+        if latest_shot is None:
+            return first_completed_id
+        proj = latest_proj
+        shot = latest_shot
+
+        take = next((t for t in shot.takes if t.id == take_id), None)
+        if take is None or take.status != "queued":
             continue
 
         take.status = "running"
