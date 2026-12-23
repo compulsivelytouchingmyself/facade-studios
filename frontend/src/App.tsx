@@ -1251,18 +1251,23 @@ export default function App() {
                   </label>
                 </div>
 
-                {/* 4-Take Audition Grid */}
-                {activeShot && false && (
+                {/* Candidate Takes (inline below prompt editor) */}
+                {activeShot && activeShot.takes.length > 0 && (
                 <div className="space-y-2">
-                  <div className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
-                    Candidate Takes ({activeShot!.takes.length})
+                  <div className="flex items-center justify-between text-xs font-semibold uppercase tracking-wider text-zinc-400">
+                    <span>Candidate Takes ({activeShot.takes.length})</span>
+                    {shotTotalDurationMs(activeShot, clockNow) > 0 && (
+                      <span className="font-mono normal-case text-zinc-300">
+                        Total: {formatDurationMs(shotTotalDurationMs(activeShot, clockNow))}
+                      </span>
+                    )}
                   </div>
                   <div className="grid grid-cols-2 gap-3">
-                    {activeShot!.takes.map((take, idx) => (
+                    {activeShot.takes.map((take, idx) => (
                       <div
                         key={take.id}
                         className={`relative p-2.5 rounded-lg border bg-zinc-900 space-y-2 ${
-                          activeShot!.approved_take_id === take.id ? 'border-emerald-500' : 'border-zinc-800'
+                          activeShot.approved_take_id === take.id ? 'border-emerald-500' : 'border-zinc-800'
                         }`}
                       >
                         <div className="grid grid-cols-3 items-center gap-2 text-xs">
@@ -1272,11 +1277,11 @@ export default function App() {
                           </span>
                           <span className="flex items-center justify-end gap-1.5 text-zinc-400">
                             <span className={take.status === 'failed' ? 'text-rose-400' : ''}>
-                              {take.status}{take.duration_ms ? ` · ${(take.duration_ms / 1000).toFixed(1)}s` : ''}
+                              {take.status}
                             </span>
                             {take.status === 'failed' && (
                               <button
-                                onClick={() => handleRetryShot(activeShot!.id, 1)}
+                                onClick={() => handleRetryShot(activeShot.id, 1)}
                                 className="px-1.5 py-0.5 rounded bg-rose-500/20 hover:bg-rose-500/35 text-rose-200 border border-rose-500/40 text-[10px] inline-flex items-center gap-1"
                               >
                                 <RotateCcw className="w-2.5 h-2.5" /> Retry
