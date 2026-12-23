@@ -1139,10 +1139,13 @@ def assemble_feature(project_id: str):
     )
     master = out_dir / "master_feature.mp4"
     if proj.album_path and Path(proj.album_path).is_file():
+        soundtrack_start = max(0.0, float(approved_clips[0][0].start_sec))
+        audio_input_args = ["-ss", f"{soundtrack_start:.3f}"] if soundtrack_start > 0 else []
         subprocess.run(
             [
                 "ffmpeg", "-y",
                 "-i", str(video_only),
+                *audio_input_args,
                 "-i", str(proj.album_path),
                 "-map", "0:v:0", "-map", "1:a:0",
                 "-c:v", "copy", "-c:a", "aac", "-b:a", "256k", "-shortest",
@@ -1153,7 +1156,7 @@ def assemble_feature(project_id: str):
     else:
         shutil.copy2(video_only, master)
 
-    proj.assembled_video_url = f"/media/projects/{project_id}/final/master_feature.mp4"
+    proj.assembled_video_url = f"/media/projects/{project_id}/final/master_feature.mp4?v={int(time.time())}"
     return save_project(proj)
 
 
