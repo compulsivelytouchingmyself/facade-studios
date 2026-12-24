@@ -115,7 +115,7 @@ def _catalog_entries() -> list[CatalogEntry]:
     for entry in entries:
         fixed_name = _normalize_lora_name(entry.filename)
         if fixed_name != entry.filename:
-            normalized.append(CatalogEntry(entry.common_name, fixed_name, entry.mandatory_keywords))
+            normalized.append(CatalogEntry(entry.common_name, fixed_name, entry.mandatory_keywords, entry.default_strength))
         else:
             normalized.append(entry)
     return normalized
@@ -737,6 +737,7 @@ async def system_status():
                 "common_name": entry.common_name,
                 "filename": entry.filename,
                 "mandatory_keywords": entry.mandatory_keywords,
+                "default_strength": entry.default_strength,
             }
             for entry in catalog
         ],
@@ -1093,8 +1094,9 @@ async def queue_yolo_run(project_id: str, req: YoloRunRequest):
         idea, inline_common_names = split_yolo_lora_directives(item.idea)
         selected_loras: list[str] = []
         seen_loras: set[str] = set()
+        catalog = _catalog_entries()
+        strength_by_file = {e.filename.casefold(): e.default_strength for e in catalog}
         if inline_common_names:
-            catalog = _catalog_entries()
             for cname in inline_common_names:
                 catalog_entry = resolve_common_name(catalog, cname)
                 if catalog_entry and catalog_entry.filename.casefold() not in seen_loras:
@@ -1107,7 +1109,11 @@ async def queue_yolo_run(project_id: str, req: YoloRunRequest):
                     seen_loras.add(clean_name.casefold())
                     selected_loras.append(clean_name)
         loras = [
-            LoraConfig(name=_normalize_lora_name(fname), strength=item.lora_strength, enabled=True)
+            LoraConfig(
+                name=_normalize_lora_name(fname),
+                strength=strength_by_file.get(_normalize_lora_name(fname).casefold(), item.lora_strength),
+                enabled=True,
+            )
             for fname in selected_loras
         ]
         shot = Shot(
@@ -1753,7 +1759,7 @@ async def download_lora(req: DownloadLoraRequest):
     try:
         upsert_catalog_entry(
             LORA_CATALOG_PATH,
-            CatalogEntry(common_name, lora_name, req.mandatory_keywords),
+            CatalogEntry(common_name, lora_name, req.mandatory_keywords, req.default_strength),
         )
     except ValueError as exc:
         if not already_present:
@@ -1764,6 +1770,7 @@ async def download_lora(req: DownloadLoraRequest):
         "lora_name": lora_name,
         "common_name": common_name,
         "mandatory_keywords": req.mandatory_keywords,
+        "default_strength": req.default_strength,
         "catalog_path": str(LORA_CATALOG_PATH),
         "path": str(dst),
         "source_kind": source_kind,
@@ -1786,7 +1793,7 @@ def update_lora_catalog(req: UpdateLoraCatalogRequest):
         common_name = validate_common_name(req.common_name)
         updated_entries = upsert_catalog_entry(
             LORA_CATALOG_PATH,
-            CatalogEntry(common_name, current.filename, req.mandatory_keywords),
+            CatalogEntry(common_name, current.filename, req.mandatory_keywords, req.default_strength),
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -1796,6 +1803,7 @@ def update_lora_catalog(req: UpdateLoraCatalogRequest):
         "filename": updated.filename,
         "common_name": updated.common_name,
         "mandatory_keywords": updated.mandatory_keywords,
+        "default_strength": updated.default_strength,
     }
 
 

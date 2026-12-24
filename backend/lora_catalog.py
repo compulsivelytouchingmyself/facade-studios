@@ -17,6 +17,18 @@ class CatalogEntry:
     common_name: str
     filename: str
     mandatory_keywords: str = ""
+    default_strength: float = 1.0
+
+
+def clamp_strength(value: object, default: float = 1.0) -> float:
+    """Parse and clamp a LoRA strength value to [0.0, 2.0]."""
+    try:
+        parsed = float(value)  # type: ignore[arg-type]
+    except Exception:
+        return default
+    if parsed != parsed:  # NaN
+        return default
+    return round(max(0.0, min(2.0, parsed)), 3)
 
 
 def validate_common_name(value: str) -> str:
@@ -64,14 +76,15 @@ def read_catalog(path: Path) -> list[CatalogEntry]:
         if not line.startswith("|") or line.startswith("|---") or "Common Name" in line:
             continue
         cells = [cell.strip().replace("\\|", "|") for cell in re.split(r"(?<!\\)\|", line)[1:-1]]
-        if len(cells) != 3:
+        if len(cells) < 3 or len(cells) > 4:
             continue
-        common_name, filename, keywords = cells
+        common_name, filename, keywords = cells[0], cells[1], cells[2]
+        strength = clamp_strength(cells[3], 1.0) if len(cells) == 4 and cells[3] else 1.0
         try:
             common_name = validate_common_name(common_name.strip("`"))
         except ValueError:
             continue
-        entries.append(CatalogEntry(common_name, filename.strip("`"), keywords))
+        entries.append(CatalogEntry(common_name, filename.strip("`"), keywords, strength))
     return entries
 
 
@@ -84,12 +97,13 @@ def write_catalog(path: Path, entries: list[CatalogEntry]) -> None:
         "This is the human-readable source of truth for LoRA common names and prompt keywords.",
         "Common names contain no spaces and may be used in YOLO shot lists as `prompt/////CommonName`.",
         "",
-        "| Common Name | Safetensors File | Mandatory Keywords |",
-        "|---|---|---|",
+        "| Common Name | Safetensors File | Mandatory Keywords | Default Strength |",
+        "|---|---|---|---|",
     ]
     for entry in ordered:
+        strength_str = f"{clamp_strength(entry.default_strength):g}"
         lines.append(
-            f"| `{_single_line(entry.common_name)}` | `{_single_line(entry.filename)}` | {_single_line(entry.mandatory_keywords)} |"
+            f"| `{_single_line(entry.common_name)}` | `{_single_line(entry.filename)}` | {_single_line(entry.mandatory_keywords)} | {strength_str} |"
         )
     lines.append("")
     tmp = path.with_suffix(path.suffix + ".tmp")
@@ -141,7 +155,14 @@ def upsert_catalog_entry(path: Path, entry: CatalogEntry) -> list[CatalogEntry]:
         item for item in entries
         if item.common_name.casefold() != name.casefold() and item.filename.casefold() != entry.filename.casefold()
     ]
-    entries.append(CatalogEntry(name, entry.filename, _single_line(entry.mandatory_keywords)))
+    entries.append(
+        CatalogEntry(
+            name,
+            entry.filename,
+            _single_line(entry.mandatory_keywords),
+            clamp_strength(entry.default_strength),
+        )
+    )
     write_catalog(path, entries)
     return entries
 

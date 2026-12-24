@@ -138,11 +138,13 @@ export default function App() {
   const [loraUrl, setLoraUrl] = useState('');
   const [loraCommonName, setLoraCommonName] = useState('');
   const [loraMandatoryKeywords, setLoraMandatoryKeywords] = useState('');
+  const [loraDefaultStrength, setLoraDefaultStrength] = useState('1.0');
   const [loraImportStatus, setLoraImportStatus] = useState('');
   const [downloadingLora, setDownloadingLora] = useState(false);
   const [editingLoraFilename, setEditingLoraFilename] = useState('');
   const [editingLoraCommonName, setEditingLoraCommonName] = useState('');
   const [editingLoraPersistentPrompt, setEditingLoraPersistentPrompt] = useState('');
+  const [editingLoraDefaultStrength, setEditingLoraDefaultStrength] = useState('1.0');
   const [savingLoraMetadata, setSavingLoraMetadata] = useState(false);
   const [selectedLoraToAdd, setSelectedLoraToAdd] = useState('');
   const [gpuHistory, setGpuHistory] = useState<number[]>([]);
@@ -502,20 +504,24 @@ export default function App() {
     setDownloadingLora(true);
     setLoraImportStatus('');
     try {
+      const strengthVal = Math.max(0, Math.min(2, Number(loraDefaultStrength)));
+      const defaultStrength = Number.isFinite(strengthVal) ? strengthVal : 1.0;
       const res = await api.downloadLora(
         loraUrl.trim(),
         loraCommonName.trim(),
         loraMandatoryKeywords.trim(),
+        defaultStrength,
       );
       setLoraUrl('');
       setLoraCommonName('');
       setLoraMandatoryKeywords('');
-      setLoraImportStatus(`Imported ${res.display_name || res.common_name} as ${res.common_name}.`);
+      setLoraDefaultStrength('1.0');
+      setLoraImportStatus(`Imported ${res.display_name || res.common_name} as ${res.common_name} (strength ${res.default_strength ?? defaultStrength}).`);
       if (attachToActiveShot && activeShot && res.lora_name) {
         const exists = activeShot.loras.some((l) => l.name === res.lora_name);
         if (!exists) {
           updateActiveShot({
-            loras: [...activeShot.loras, { name: res.lora_name, strength: 1.0, enabled: true }],
+            loras: [...activeShot.loras, { name: res.lora_name, strength: res.default_strength ?? defaultStrength, enabled: true }],
           });
         }
       }
@@ -530,16 +536,19 @@ export default function App() {
   const handleAttachExistingLora = (loraName: string) => {
     if (!activeShot || !loraName) return;
     if (activeShot.loras.some((l) => l.name === loraName)) return;
+    const entry = (status?.lora_catalog || []).find((item) => item.filename === loraName);
+    const defaultStrength = typeof entry?.default_strength === 'number' ? entry.default_strength : 1.0;
     updateActiveShot({
-      loras: [...activeShot.loras, { name: loraName, strength: 1.0, enabled: true }],
+      loras: [...activeShot.loras, { name: loraName, strength: defaultStrength, enabled: true }],
     });
     setSelectedLoraToAdd('');
   };
 
-  const beginEditingLora = (filename: string, commonName: string, persistentPrompt: string) => {
+  const beginEditingLora = (filename: string, commonName: string, persistentPrompt: string, defaultStrength = 1.0) => {
     setEditingLoraFilename(filename);
     setEditingLoraCommonName(commonName);
     setEditingLoraPersistentPrompt(persistentPrompt);
+    setEditingLoraDefaultStrength(String(defaultStrength));
     setLoraImportStatus('');
   };
 
@@ -547,6 +556,7 @@ export default function App() {
     setEditingLoraFilename('');
     setEditingLoraCommonName('');
     setEditingLoraPersistentPrompt('');
+    setEditingLoraDefaultStrength('1.0');
   };
 
   const handleSaveLoraMetadata = async () => {
@@ -558,13 +568,16 @@ export default function App() {
     setSavingLoraMetadata(true);
     setLoraImportStatus('');
     try {
+      const parsedStrength = Math.max(0, Math.min(2, Number(editingLoraDefaultStrength)));
+      const strength = Number.isFinite(parsedStrength) ? parsedStrength : 1.0;
       const updated = await api.updateLoraCatalog(
         editingLoraFilename,
         editingLoraCommonName.trim(),
         editingLoraPersistentPrompt.trim(),
+        strength,
       );
       cancelEditingLora();
-      setLoraImportStatus(`Updated ${updated.common_name}. Its persistent prompt will be added after rewriting.`);
+      setLoraImportStatus(`Updated ${updated.common_name} (default strength ${updated.default_strength ?? strength}).`);
       await refreshAll();
     } catch (e: any) {
       setErrorMsg(e.message);
@@ -1722,18 +1735,29 @@ export default function App() {
                   onChange={(e) => setLoraUrl(e.target.value)}
                 />
               </div>
-              <div className="grid grid-cols-2 gap-1.5">
+              <div className="grid grid-cols-12 gap-1.5">
                 <input
-                  className="bg-zinc-950 border border-zinc-800 rounded px-2 py-1 text-xs"
+                  className="col-span-5 bg-zinc-950 border border-zinc-800 rounded px-2 py-1 text-xs"
                   placeholder="Common name (no spaces)"
                   value={loraCommonName}
                   onChange={(e) => setLoraCommonName(e.target.value.replace(/\s+/g, ''))}
                 />
                 <input
-                  className="bg-zinc-950 border border-zinc-800 rounded px-2 py-1 text-xs"
+                  className="col-span-5 bg-zinc-950 border border-zinc-800 rounded px-2 py-1 text-xs"
                   placeholder="Mandatory keywords"
                   value={loraMandatoryKeywords}
                   onChange={(e) => setLoraMandatoryKeywords(e.target.value)}
+                />
+                <input
+                  type="number"
+                  min={0}
+                  max={2}
+                  step={0.05}
+                  className="col-span-2 bg-zinc-950 border border-zinc-800 rounded px-1.5 py-1 text-xs text-right"
+                  placeholder="1.0"
+                  title="Default strength (0.0 to 2.0)"
+                  value={loraDefaultStrength}
+                  onChange={(e) => setLoraDefaultStrength(e.target.value)}
                 />
               </div>
               <div className="flex items-center justify-between gap-2">
@@ -2198,9 +2222,10 @@ export default function App() {
                   <div className="text-xs font-semibold uppercase tracking-wider text-zinc-400 flex items-center gap-1.5"><Layers className="w-3.5 h-3.5 text-sky-400" /> LoRA Library</div>
                   <p className="text-xs leading-5 text-zinc-500">Import from CivitAI, Hugging Face, or a direct safetensors URL. Vast credentials are used automatically.</p>
                   <input className="w-full bg-zinc-950 border border-zinc-800 rounded px-3 py-2 text-xs" placeholder="CivitAI model page or safetensors URL" value={loraUrl} onChange={(e) => setLoraUrl(e.target.value)} />
-                  <div className="grid grid-cols-2 gap-2">
-                    <input className="bg-zinc-950 border border-zinc-800 rounded px-3 py-2 text-xs" placeholder="Common name (no spaces)" value={loraCommonName} onChange={(e) => setLoraCommonName(e.target.value.replace(/\s+/g, ''))} />
-                    <input className="bg-zinc-950 border border-zinc-800 rounded px-3 py-2 text-xs" placeholder="Mandatory keywords" value={loraMandatoryKeywords} onChange={(e) => setLoraMandatoryKeywords(e.target.value)} />
+                  <div className="grid grid-cols-12 gap-2">
+                    <input className="col-span-4 bg-zinc-950 border border-zinc-800 rounded px-3 py-2 text-xs" placeholder="Common name (no spaces)" value={loraCommonName} onChange={(e) => setLoraCommonName(e.target.value.replace(/\s+/g, ''))} />
+                    <input className="col-span-6 bg-zinc-950 border border-zinc-800 rounded px-3 py-2 text-xs" placeholder="Mandatory keywords" value={loraMandatoryKeywords} onChange={(e) => setLoraMandatoryKeywords(e.target.value)} />
+                    <input type="number" min={0} max={2} step={0.05} className="col-span-2 bg-zinc-950 border border-zinc-800 rounded px-2 py-2 text-xs text-right" placeholder="1.0" title="Default strength (0.0 to 2.0)" value={loraDefaultStrength} onChange={(e) => setLoraDefaultStrength(e.target.value)} />
                   </div>
                   <button onClick={() => handleDownloadLora(false)} disabled={downloadingLora || !loraUrl.trim() || !loraCommonName.trim()} className="w-full py-2 rounded bg-sky-600 hover:bg-sky-500 disabled:opacity-40 text-sm font-medium">{downloadingLora ? 'Downloading…' : 'Download to Library'}</button>
                   {loraImportStatus && <p className="text-xs text-emerald-400">{loraImportStatus}</p>}
@@ -2215,6 +2240,10 @@ export default function App() {
                           <span className="text-zinc-400">Persistent prompt / mandatory keywords</span>
                           <textarea rows={4} className="w-full resize-y bg-zinc-900 border border-zinc-700 focus:border-sky-500 rounded px-2.5 py-2 leading-5" placeholder="Exact text placed at the top of the final video prompt" value={editingLoraPersistentPrompt} onChange={(e) => setEditingLoraPersistentPrompt(e.target.value)} />
                         </label>
+                        <label className="block space-y-1">
+                          <span className="text-zinc-400">Default strength (0.0 – 2.0)</span>
+                          <input type="number" min={0} max={2} step={0.05} className="w-28 bg-zinc-900 border border-zinc-700 focus:border-sky-500 rounded px-2.5 py-1.5 text-right font-mono" value={editingLoraDefaultStrength} onChange={(e) => setEditingLoraDefaultStrength(e.target.value)} />
+                        </label>
                         <div className="rounded border border-violet-500/20 bg-violet-500/5 px-2.5 py-2 text-[11px] leading-4 text-violet-200">Rendered as <span className="font-mono">Mandatory LoRA Keywords: ...</span> at the top of the final prompt, after rewriting.</div>
                         <div className="truncate font-mono text-[10px] text-zinc-600" title={entry.filename}>{entry.filename}</div>
                         <div className="flex gap-2">
@@ -2223,8 +2252,14 @@ export default function App() {
                         </div>
                       </div>
                     ) : (
-                      <button key={entry.filename} type="button" onClick={() => beginEditingLora(entry.filename, entry.common_name, entry.mandatory_keywords)} className="w-full rounded bg-zinc-950 hover:bg-zinc-900 border border-zinc-800 hover:border-sky-500/50 px-2.5 py-2 text-left text-xs transition-colors">
-                        <div className="flex items-center justify-between gap-2"><span className="font-medium text-sky-200">{entry.common_name}</span><span className="text-[10px] text-zinc-600">Edit</span></div>
+                      <button key={entry.filename} type="button" onClick={() => beginEditingLora(entry.filename, entry.common_name, entry.mandatory_keywords, entry.default_strength ?? 1.0)} className="w-full rounded bg-zinc-950 hover:bg-zinc-900 border border-zinc-800 hover:border-sky-500/50 px-2.5 py-2 text-left text-xs transition-colors">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-medium text-sky-200">{entry.common_name}</span>
+                          <span className="flex items-center gap-2 text-[10px]">
+                            <span className="font-mono text-amber-300">{entry.default_strength ?? 1.0}</span>
+                            <span className="text-zinc-600">Edit</span>
+                          </span>
+                        </div>
                         <div className="truncate text-zinc-500 mt-0.5" title={entry.mandatory_keywords}>{entry.mandatory_keywords || 'No persistent prompt yet'}</div>
                       </button>
                     ))}

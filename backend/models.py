@@ -157,12 +157,14 @@ class DownloadLoraRequest(BaseModel):
     filename: Optional[str] = None
     common_name: str
     mandatory_keywords: str = ""
+    default_strength: float = Field(default=1.0, ge=0.0, le=2.0)
 
 
 class UpdateLoraCatalogRequest(BaseModel):
     filename: str
     common_name: str
     mandatory_keywords: str = ""
+    default_strength: float = Field(default=1.0, ge=0.0, le=2.0)
 
 
 class YoloShotItem(BaseModel):

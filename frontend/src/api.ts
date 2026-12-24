@@ -193,8 +193,8 @@ export const api = {
   colorMatchDownloadUrl: (projectId: string) =>
     `/api/projects/${projectId}/color-match/download`,
 
-  downloadLora: (source: string, commonName: string, mandatoryKeywords: string, filename?: string) =>
-    jsonFetch<{ status: string; lora_name: string; common_name: string; mandatory_keywords: string; source_kind: string; display_name: string }>('/api/loras/download', {
+  downloadLora: (source: string, commonName: string, mandatoryKeywords: string, defaultStrength = 1.0, filename?: string) =>
+    jsonFetch<{ status: string; lora_name: string; common_name: string; mandatory_keywords: string; default_strength: number; source_kind: string; display_name: string }>('/api/loras/download', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -202,17 +202,19 @@ export const api = {
         filename: filename || null,
         common_name: commonName,
         mandatory_keywords: mandatoryKeywords,
+        default_strength: defaultStrength,
       }),
     }),
 
-  updateLoraCatalog: (filename: string, commonName: string, mandatoryKeywords: string) =>
-    jsonFetch<{ status: string; filename: string; common_name: string; mandatory_keywords: string }>('/api/loras/catalog', {
+  updateLoraCatalog: (filename: string, commonName: string, mandatoryKeywords: string, defaultStrength = 1.0) =>
+    jsonFetch<{ status: string; filename: string; common_name: string; mandatory_keywords: string; default_strength: number }>('/api/loras/catalog', {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         filename,
         common_name: commonName,
         mandatory_keywords: mandatoryKeywords,
+        default_strength: defaultStrength,
       }),
     }),
 };

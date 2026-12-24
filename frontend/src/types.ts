@@ -41,6 +41,7 @@ export interface LoraCatalogEntry {
   common_name: string;
   filename: string;
   mandatory_keywords: string;
+  default_strength?: number;
 }
 
 export interface Shot {
