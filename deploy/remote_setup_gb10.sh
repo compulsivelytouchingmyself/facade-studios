@@ -80,9 +80,17 @@ fi
 "$PIP" install --no-cache-dir comfy-kitchen || true
 
 # 2. Headless ComfyUI + H3 custom nodes
-if [[ ! -d "$COMFY_DIR/.git" ]]; then
-  echo "[facade] Cloning ComfyUI..."
+if [[ -f "$COMFY_DIR/main.py" ]]; then
+  echo "[facade] Reusing existing ComfyUI at $COMFY_DIR"
+elif [[ ! -d "$COMFY_DIR" ]] || [[ -z "$(ls -A "$COMFY_DIR" 2>/dev/null)" ]]; then
+  echo "[facade] Cloning ComfyUI into $COMFY_DIR..."
   git clone --depth 1 https://github.com/comfyanonymous/ComfyUI.git "$COMFY_DIR"
+else
+  echo "[facade] Existing non-empty directory at $COMFY_DIR has no main.py; falling back to /workspace/ComfyUI"
+  COMFY_DIR="/workspace/ComfyUI"
+  if [[ ! -f "$COMFY_DIR/main.py" ]]; then
+    git clone --depth 1 https://github.com/comfyanonymous/ComfyUI.git "$COMFY_DIR"
+  fi
 fi
 "$PIP" install --no-cache-dir -r "$COMFY_DIR/requirements.txt"
 
@@ -92,7 +100,7 @@ mkdir -p "$CUSTOM_NODES"
 clone_node() {
   local url="$1"
   local name="$2"
-  if [[ ! -d "$CUSTOM_NODES/$name/.git" ]]; then
+  if [[ ! -d "$CUSTOM_NODES/$name" ]]; then
     echo "[facade] Installing custom node: $name"
     git clone --depth 1 "$url" "$CUSTOM_NODES/$name" || true
     if [[ -f "$CUSTOM_NODES/$name/requirements.txt" ]]; then
