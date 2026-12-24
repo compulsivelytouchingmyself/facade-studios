@@ -260,7 +260,7 @@ environment=PYTHONUNBUFFERED="1"
 
 [program:h3-studio]
 directory=$STUDIO_DIR/backend
-command=/bin/bash -lc 'set -a; [[ -f /etc/environment ]] && source /etc/environment 2>/dev/null || true; [[ -f /opt/supervisor-scripts/utils/environment.sh ]] && source /opt/supervisor-scripts/utils/environment.sh 2>/dev/null || true; set +a; export H3_DATA_ROOT="'"$DATA_ROOT"'" H3_LORA_DIR="'"$LORA_DIR"'" H3_COMFY_DIR="'"$COMFY_DIR"'"; mkdir -p "$H3_DATA_ROOT/lora" "$H3_DATA_ROOT/projects" "$H3_DATA_ROOT/outputs"; exec '"$PY"' -m uvicorn app:app --host 0.0.0.0 --port 7860'
+command=/bin/bash -lc 'set -a; [[ -f /etc/environment ]] && source /etc/environment 2>/dev/null || true; [[ -f /opt/supervisor-scripts/utils/environment.sh ]] && source /opt/supervisor-scripts/utils/environment.sh 2>/dev/null || true; set +a; export H3_DATA_ROOT="$DATA_ROOT" H3_LORA_DIR="$LORA_DIR" H3_COMFY_DIR="$COMFY_DIR"; mkdir -p "$LORA_DIR" "$PROJECTS_DATA_DIR" "$OUTPUTS_DATA_DIR"; exec $PY -m uvicorn app:app --host 0.0.0.0 --port 7860'
 autostart=true
 autorestart=true
 stdout_logfile=/workspace/logs/h3-studio.log
