@@ -1390,18 +1390,20 @@ def assemble_feature(project_id: str):
             normalized_clips.append(normalized)
 
         _set_assembly_state(project_id, state="running", percent=84, step="Concatenating clips…")
-        concat_txt = out_dir / "concat.txt"
-        concat_txt.write_text(
-            "".join(f"file '{c.as_posix()}'\n" for c in normalized_clips),
-            encoding="utf-8",
-        )
-        video_only = out_dir / "master_video_only.mp4"
-        subprocess.run(
-            ["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", str(concat_txt), "-c", "copy", str(video_only)],
-            check=True, capture_output=True,
-        )
-        master = out_dir / "master_feature.mp4"
-        if proj.album_path and Path(proj.album_path).is_file():
+        # Concatenate via filter_complex when preserving clip audio so AAC priming
+        # samples never overlap/garble at segment boundaries.
+        if has_soundtrack:
+            concat_txt = out_dir / "concat.txt"
+            concat_txt.write_text(
+                "".join(f"file '{c.as_posix()}'\n" for c in normalized_clips),
+                encoding="utf-8",
+            )
+            video_only = out_dir / "master_video_only.mp4"
+            subprocess.run(
+                ["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", str(concat_txt), "-c", "copy", str(video_only)],
+                check=True, capture_output=True,
+            )
+            master = out_dir / "master_feature.mp4"
             _set_assembly_state(project_id, state="running", percent=92, step="Muxing soundtrack audio…")
             soundtrack_start = max(0.0, float(approved_clips[0][0].start_sec))
             audio_input_args = ["-ss", f"{soundtrack_start:.3f}"] if soundtrack_start > 0 else []
@@ -1418,7 +1420,28 @@ def assemble_feature(project_id: str):
                 check=True, capture_output=True,
             )
         else:
-            shutil.copy2(video_only, master)
+            master = out_dir / "master_feature.mp4"
+            inputs: list[str] = []
+            for clip_path in normalized_clips:
+                inputs.extend(["-i", str(clip_path)])
+            a_labels = "".join(f"[{i}:a:0]" for i in range(len(normalized_clips)))
+            v_labels = "".join(f"[{i}:v:0]" for i in range(len(normalized_clips)))
+            filter_complex = (
+                f"{v_labels}concat=n={len(normalized_clips)}:v=1:a=0[vout];"
+                f"{a_labels}concat=n={len(normalized_clips)}:v=0:a=1[aout]"
+            )
+            subprocess.run(
+                [
+                    "ffmpeg", "-y",
+                    *inputs,
+                    "-filter_complex", filter_complex,
+                    "-map", "[vout]", "-map", "[aout]",
+                    "-c:v", "libx264", "-preset", "fast", "-crf", "16", "-pix_fmt", "yuv420p",
+                    "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
+                    str(master),
+                ],
+                check=True, capture_output=True,
+            )
 
         proj.assembled_video_url = f"/media/projects/{project_id}/final/master_feature.mp4?v={int(time.time())}"
         saved = save_project(proj)
