@@ -165,18 +165,74 @@ def extract_last_frame_ffmpeg(video_path: Path, frame_path: Path) -> Path:
     return frame_path
 
 
-def extract_tail_clip_ffmpeg(video_path: Path, dst_clip: Path, tail_frames: int, fps: int = 24) -> Path:
-    """Extract the exact last `tail_frames` from a video for seamless continuation."""
+def probe_video_frame_count(video_path: Path) -> int:
+    """Count exact video frames in a clip via ffprobe."""
+    output = subprocess.check_output(
+        [
+            "ffprobe", "-v", "error", "-count_frames",
+            "-select_streams", "v:0",
+            "-show_entries", "stream=nb_read_frames,nb_frames",
+            "-of", "json", str(video_path),
+        ],
+        text=True,
+    )
+    streams = json.loads(output).get("streams", [])
+    if streams:
+        for key in ("nb_read_frames", "nb_frames"):
+            val = streams[0].get(key)
+            if val and val != "N/A":
+                return int(val)
+    raise RuntimeError(f"Could not count frames in {video_path}")
+
+
+def extract_tail_clip_ffmpeg(
+    video_path: Path,
+    dst_clip: Path,
+    tail_frames: int,
+    fps: int = 24,
+    end_frame: Optional[int] = None,
+) -> Path:
+    """Extract the exact `tail_frames` ending at `end_frame` (or EOF) using frame-accurate trim.
+
+    Passing `end_frame` equal to the parent shot's trimmed assembly end frame eliminates
+    dropped/skipped frames caused by H3's 5+17k lattice padding beyond shot duration.
+    """
     dst_clip.parent.mkdir(parents=True, exist_ok=True)
-    tail_sec = tail_frames / float(fps)
+    total_frames = probe_video_frame_count(video_path)
+    end = min(total_frames, max(1, int(end_frame))) if end_frame is not None else total_frames
+    start = max(0, end - max(1, int(tail_frames)))
+    vf = f"trim=start_frame={start}:end_frame={end},setpts=PTS-STARTPTS"
+    start_sec = start / float(fps)
+    end_sec = end / float(fps)
+    af = f"atrim=start={start_sec:.6f}:end={end_sec:.6f},asetpts=PTS-STARTPTS"
+
+    # Check if source clip contains an audio stream
+    has_audio = False
+    try:
+        probe_a = subprocess.check_output(
+            [
+                "ffprobe", "-v", "error", "-select_streams", "a:0",
+                "-show_entries", "stream=codec_type", "-of", "csv=p=0", str(video_path),
+            ],
+            text=True,
+        ).strip()
+        has_audio = bool(probe_a)
+    except Exception:
+        has_audio = False
+
     cmd = [
         "ffmpeg", "-y",
-        "-sseof", f"-{tail_sec:.4f}",
         "-i", str(video_path),
-        "-c:v", "libx264", "-crf", "12", "-pix_fmt", "yuv420p",
-        "-c:a", "pcm_s16le",
-        str(dst_clip),
+        "-vf", vf,
     ]
+    if has_audio:
+        cmd.extend(["-af", af, "-c:a", "pcm_s16le"])
+    else:
+        cmd.append("-an")
+    cmd.extend([
+        "-c:v", "libx264", "-crf", "12", "-pix_fmt", "yuv420p", "-r", str(fps),
+        str(dst_clip),
+    ])
     subprocess.run(cmd, check=True, capture_output=True)
     return dst_clip
 

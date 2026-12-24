@@ -316,7 +316,15 @@ async def _render_single_shot(project_id: str, shot_id: str, job_epoch: Optional
             parent_take = next((t for t in parent_shot.takes if t.id == shot.parent_take_id), None)
             if parent_take and parent_take.video_path and Path(parent_take.video_path).is_file():
                 tail_mp4 = _project_dir(project_id) / "shots" / shot.id / "parent_tail.mp4"
-                extract_tail_clip_ffmpeg(Path(parent_take.video_path), tail_mp4, shot.overlap_frames)
+                parent_overlap = max(0, int(parent_shot.overlap_frames)) if parent_shot.mode == "continue" else 0
+                parent_content_frames = max(1, round(float(parent_shot.duration_sec) * 24))
+                parent_end_frame = parent_overlap + parent_content_frames
+                extract_tail_clip_ffmpeg(
+                    Path(parent_take.video_path),
+                    tail_mp4,
+                    shot.overlap_frames,
+                    end_frame=parent_end_frame,
+                )
                 cont_rel = stage_file_to_comfy_input(tail_mp4, f"{project_id}/{shot.id}")
 
     # Continuation output begins with the preserved parent tail. Generate enough
