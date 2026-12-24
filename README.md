@@ -69,7 +69,14 @@ The installer packages only the application source and sends it over SSH. On the
 6. Registers the prompt rewriter, ComfyUI (enabling `--highvram` automatically for unified-memory or `>= 64 GB` VRAM GPUs; override with `H3_COMFY_VRAM_FLAG`), and Facade backend as Supervisor services.
 7. Runs the Studio on remote port 7860 and opens a private local SSH tunnel to it.
 
-Large assets are cached under `/workspace`, so rerunning the installer reuses completed downloads. Application projects and renders live under `/workspace/h3_studio_data` unless `H3_DATA_ROOT` is changed.
+Large model assets are cached under `/workspace`, so rerunning the installer reuses completed downloads. All user-owned files live together in one unified folder:
+
+```text
+/workspace/h3.user.data/
+├── lora/      # Imported LoRA .safetensors + LORA_CATALOG.md (symlinked into ComfyUI)
+├── projects/  # Project JSON, soundtracks, reference images, takes & assembled masters
+└── outputs/   # Raw ComfyUI render outputs (symlinked from ComfyUI/output)
+```
 
 ## One-command Linux cloud install
 

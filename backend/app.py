@@ -71,10 +71,11 @@ from lora_catalog import (
 from prompt_rewriter import compile_sections_to_prompt, enforce_exclusive_audio, rewrite_prompt
 
 
-DATA_ROOT = Path(os.environ.get("H3_DATA_ROOT", "/workspace/h3_studio_data")).expanduser()
+DATA_ROOT = Path(os.environ.get("H3_DATA_ROOT", "/workspace/h3.user.data")).expanduser()
 PROJECTS_DIR = DATA_ROOT / "projects"
+OUTPUTS_DIR = DATA_ROOT / "outputs"
 FRONTEND_DIST = Path(__file__).resolve().parent.parent / "frontend" / "dist"
-LORAS_ROOT = COMFY_DIR / "models" / "loras"
+LORAS_ROOT = Path(os.environ.get("H3_LORA_DIR", str(DATA_ROOT / "lora"))).expanduser()
 LORA_CATALOG_PATH = LORAS_ROOT / "LORA_CATALOG.md"
 
 render_queue: asyncio.Queue[dict] = asyncio.Queue()
@@ -630,6 +631,8 @@ app.add_middleware(
 )
 
 PROJECTS_DIR.mkdir(parents=True, exist_ok=True)
+OUTPUTS_DIR.mkdir(parents=True, exist_ok=True)
+LORAS_ROOT.mkdir(parents=True, exist_ok=True)
 app.mount("/media/projects", StaticFiles(directory=str(PROJECTS_DIR)), name="media_projects")
 
 
@@ -683,12 +686,14 @@ async def system_status():
     available_unets = sorted(
         p.name for p in (models_dir / "diffusion_models").glob("*.safetensors")
     ) if (models_dir / "diffusion_models").is_dir() else []
-    loras_root = models_dir / "loras"
+    loras_root = LORAS_ROOT
+    comfy_loras_root = models_dir / "loras"
+    scan_root = comfy_loras_root if comfy_loras_root.is_dir() else loras_root
     available_loras = sorted(
-        p.relative_to(loras_root).as_posix()
-        for p in loras_root.rglob("*.safetensors")
+        p.relative_to(scan_root).as_posix()
+        for p in scan_root.rglob("*.safetensors")
         if _is_valid_safetensors(p)
-    ) if loras_root.is_dir() else []
+    ) if scan_root.is_dir() else []
     catalog = _catalog_entries()
     return {
         "comfy": comfy,
@@ -708,6 +713,9 @@ async def system_status():
         "lora_catalog_path": str(LORA_CATALOG_PATH),
         "assembly": assembly_status,
         "data_root": str(DATA_ROOT),
+        "projects_dir": str(PROJECTS_DIR),
+        "outputs_dir": str(OUTPUTS_DIR),
+        "loras_dir": str(LORAS_ROOT),
     }
 
 
@@ -1657,8 +1665,15 @@ async def _resolve_lora_download_urls(
 
 @app.post("/api/loras/download")
 async def download_lora(req: DownloadLoraRequest):
-    loras_dir = COMFY_DIR / "models" / "loras" / "h3_studio"
+    loras_dir = LORAS_ROOT
     loras_dir.mkdir(parents=True, exist_ok=True)
+    # Keep ComfyUI's h3_studio symlink pointing at LORAS_ROOT when running locally
+    comfy_link = COMFY_DIR / "models" / "loras" / "h3_studio"
+    if not comfy_link.exists() and comfy_link.parent.is_dir():
+        try:
+            comfy_link.symlink_to(loras_dir)
+        except Exception:
+            pass
     try:
         common_name = validate_common_name(req.common_name)
     except ValueError as exc:

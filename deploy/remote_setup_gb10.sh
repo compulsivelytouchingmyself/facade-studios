@@ -4,7 +4,10 @@ set -Eeuo pipefail
 # Multi-arch (ARM64 GB10/DGX Spark & x86_64 H200/H100/B200/RTX) setup for Facade Studios + headless ComfyUI
 STUDIO_DIR="${H3_STUDIO_DIR:-/workspace/h3-studio}"
 COMFY_DIR="${H3_COMFY_DIR:-/workspace/ComfyUI}"
-DATA_ROOT="${H3_DATA_ROOT:-/workspace/h3_studio_data}"
+DATA_ROOT="${H3_DATA_ROOT:-/workspace/h3.user.data}"
+LORA_DIR="$DATA_ROOT/lora"
+PROJECTS_DATA_DIR="$DATA_ROOT/projects"
+OUTPUTS_DATA_DIR="$DATA_ROOT/outputs"
 REWRITER_DIR="${H3_REWRITER_DIR:-/workspace/h3-rewriter}"
 VENV="/venv/main"
 PY="$VENV/bin/python"
@@ -60,7 +63,13 @@ if [[ -f /opt/supervisor-scripts/utils/environment.sh ]]; then
 fi
 
 echo "[facade] Using Python: $($PY --version)"
-mkdir -p "$DATA_ROOT" /workspace/logs
+mkdir -p "$LORA_DIR" "$PROJECTS_DATA_DIR" "$OUTPUTS_DATA_DIR" /workspace/logs
+
+# One-time non-destructive migration from legacy /workspace/h3_studio_data -> /workspace/h3.user.data
+if [[ -d /workspace/h3_studio_data/projects ]] && [[ -z "$(ls -A "$PROJECTS_DATA_DIR" 2>/dev/null)" ]]; then
+  echo "[facade] Migrating existing projects into $PROJECTS_DATA_DIR..."
+  cp -a /workspace/h3_studio_data/projects/. "$PROJECTS_DATA_DIR/"
+fi
 
 # The Windows installer transfers a compact source archive without .git.
 # Attach that working tree to GitHub so future `python3 -m manager update`
@@ -96,6 +105,24 @@ fi
 
 CUSTOM_NODES="$COMFY_DIR/custom_nodes"
 mkdir -p "$CUSTOM_NODES"
+
+# Wire ComfyUI's h3_studio LoRA folder and output folder directly into the unified user data dir
+mkdir -p "$COMFY_DIR/models/loras" "$LORA_DIR" "$OUTPUTS_DATA_DIR"
+if [[ -d "$COMFY_DIR/models/loras/h3_studio" ]] && [[ ! -L "$COMFY_DIR/models/loras/h3_studio" ]]; then
+  echo "[facade] Moving existing LoRAs into $LORA_DIR..."
+  cp -an "$COMFY_DIR/models/loras/h3_studio/." "$LORA_DIR/" || true
+  rm -rf "$COMFY_DIR/models/loras/h3_studio"
+fi
+if [[ -f "$COMFY_DIR/models/loras/LORA_CATALOG.md" ]] && [[ ! -f "$LORA_DIR/LORA_CATALOG.md" ]]; then
+  cp -a "$COMFY_DIR/models/loras/LORA_CATALOG.md" "$LORA_DIR/LORA_CATALOG.md"
+fi
+ln -sfn "$LORA_DIR" "$COMFY_DIR/models/loras/h3_studio"
+
+if [[ -d "$COMFY_DIR/output" ]] && [[ ! -L "$COMFY_DIR/output" ]]; then
+  cp -an "$COMFY_DIR/output/." "$OUTPUTS_DATA_DIR/" || true
+  rm -rf "$COMFY_DIR/output"
+fi
+ln -sfn "$OUTPUTS_DATA_DIR" "$COMFY_DIR/output"
 
 clone_node() {
   local url="$1"
@@ -231,7 +258,7 @@ autostart=true
 autorestart=true
 stdout_logfile=/workspace/logs/h3-studio.log
 stderr_logfile=/workspace/logs/h3-studio.err.log
-environment=PYTHONUNBUFFERED="1",H3_COMFY_DIR="$COMFY_DIR",H3_DATA_ROOT="$DATA_ROOT",H3_COMFY_URL="http://127.0.0.1:8188",H3_LLM_BASE_URL="http://127.0.0.1:8001/v1",H3_LLM_MODEL="h3-ref2va-rewriter",H3_TEXT_ENCODER="$H3_TEXT_ENCODER"
+environment=PYTHONUNBUFFERED="1",H3_COMFY_DIR="$COMFY_DIR",H3_DATA_ROOT="$DATA_ROOT",H3_LORA_DIR="$LORA_DIR",H3_COMFY_URL="http://127.0.0.1:8188",H3_LLM_BASE_URL="http://127.0.0.1:8001/v1",H3_LLM_MODEL="h3-ref2va-rewriter",H3_TEXT_ENCODER="$H3_TEXT_ENCODER"
 EOF
 
 cat > /etc/supervisor/conf.d/h3-prompt-rewriter.conf <<EOF

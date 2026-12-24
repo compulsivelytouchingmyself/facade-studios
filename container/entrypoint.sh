@@ -3,11 +3,14 @@ set -Eeuo pipefail
 
 FACADE_WORKSPACE="${FACADE_WORKSPACE:-/workspace/facade}"
 COMFY_DIR="${H3_COMFY_DIR:-/opt/ComfyUI}"
-DATA_ROOT="${H3_DATA_ROOT:-$FACADE_WORKSPACE/data}"
+DATA_ROOT="${H3_DATA_ROOT:-/workspace/h3.user.data}"
+LORA_DIR="${H3_LORA_DIR:-$DATA_ROOT/lora}"
+PROJECTS_DATA_DIR="$DATA_ROOT/projects"
+OUTPUTS_DATA_DIR="$DATA_ROOT/outputs"
 MODEL_ROOT="$FACADE_WORKSPACE/models"
 REWRITER_MODELS="$FACADE_WORKSPACE/rewriter-models"
 
-mkdir -p "$FACADE_WORKSPACE" "$DATA_ROOT" "$MODEL_ROOT/loras/h3_studio" "$FACADE_WORKSPACE/logs"
+mkdir -p "$FACADE_WORKSPACE" "$LORA_DIR" "$PROJECTS_DATA_DIR" "$OUTPUTS_DATA_DIR" "$MODEL_ROOT/loras" "$FACADE_WORKSPACE/logs"
 
 # Early hand-built container releases did not carry the Dockerfile's ffmpeg
 # layer. Audio uploads appear to finish in the browser, then fail when the
@@ -44,7 +47,17 @@ if [[ ! -L "$COMFY_DIR/models" ]] || [[ "$(readlink -f "$COMFY_DIR/models")" != 
   rm -rf "$COMFY_DIR/models"
   ln -s "$MODEL_ROOT" "$COMFY_DIR/models"
 fi
-mkdir -p "$COMFY_DIR/input" "$COMFY_DIR/output" "$COMFY_DIR/temp"
+mkdir -p "$COMFY_DIR/input" "$COMFY_DIR/temp" "$COMFY_DIR/models/loras"
+if [[ -d "$MODEL_ROOT/loras/h3_studio" ]] && [[ ! -L "$MODEL_ROOT/loras/h3_studio" ]]; then
+  cp -an "$MODEL_ROOT/loras/h3_studio/." "$LORA_DIR/" || true
+  rm -rf "$MODEL_ROOT/loras/h3_studio"
+fi
+ln -sfn "$LORA_DIR" "$MODEL_ROOT/loras/h3_studio"
+if [[ -d "$COMFY_DIR/output" ]] && [[ ! -L "$COMFY_DIR/output" ]]; then
+  cp -an "$COMFY_DIR/output/." "$OUTPUTS_DATA_DIR/" || true
+  rm -rf "$COMFY_DIR/output"
+fi
+ln -sfn "$OUTPUTS_DATA_DIR" "$COMFY_DIR/output"
 
 cleanup() {
   trap - TERM INT EXIT
