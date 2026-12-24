@@ -162,13 +162,24 @@ def probe_duration(video_path: Path) -> float:
 
 def extract_frame_png(video_path: Path, dst_png: Path, timestamp_sec: Optional[float] = None, from_end: bool = False) -> Path:
     dst_png.parent.mkdir(parents=True, exist_ok=True)
+    if dst_png.exists():
+        dst_png.unlink(missing_ok=True)
     cmd = ["ffmpeg", "-y"]
     if from_end:
         cmd.extend(["-sseof", "-0.08"])
     elif timestamp_sec is not None and timestamp_sec > 0:
         cmd.extend(["-ss", f"{timestamp_sec:.3f}"])
     cmd.extend(["-i", str(video_path), "-frames:v", "1", str(dst_png)])
-    subprocess.run(cmd, check=True, capture_output=True)
+    subprocess.run(cmd, check=False, capture_output=True)
+    if from_end and (not dst_png.is_file() or dst_png.stat().st_size == 0):
+        # Very short segments (< 0.08s) produce no frame with -sseof -0.08; fall back to first frame.
+        subprocess.run(
+            ["ffmpeg", "-y", "-i", str(video_path), "-frames:v", "1", str(dst_png)],
+            check=True,
+            capture_output=True,
+        )
+    elif not dst_png.is_file() or dst_png.stat().st_size == 0:
+        raise RuntimeError(f"FFmpeg could not extract a frame from {video_path} to {dst_png}")
     return dst_png
 
 
@@ -289,9 +300,10 @@ def run_color_match_pipeline(
                 write_hald_clut_png(prev_graded_last_rgb, src_rgb, lut_png, strength=strength, level=8)
                 apply_hald_clut_to_segment(seg, lut_png, dst_seg)
 
-            last_png = frames_dir / f"seg_{idx:03d}_last.png"
-            extract_frame_png(dst_seg, last_png, from_end=True)
-            prev_graded_last_rgb = load_rgb_frame(last_png)
+            if idx < total - 1:
+                last_png = frames_dir / f"seg_{idx:03d}_last.png"
+                extract_frame_png(dst_seg, last_png, from_end=True)
+                prev_graded_last_rgb = load_rgb_frame(last_png)
 
         graded_segments.append(dst_seg)
 
