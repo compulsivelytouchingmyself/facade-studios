@@ -1534,22 +1534,26 @@ def assemble_feature(project_id: str):
             ]
             if any(x > 0 for x in xfades) and len(normalized_clips) > 1:
                 durations = [_probe_video_frame_count(p) / float(fps) for p in normalized_clips]
-                v_prev = "[0:v:0]"
+                parts: list[str] = []
+                # Normalize every video input to a single timebase so concat + xfade never mismatch.
+                for i in range(len(normalized_clips)):
+                    parts.append(f"[{i}:v:0]settb=AVTB,fps={fps}[vn{i}]")
+                v_prev = "[vn0]"
                 a_prev = "[0:a:0]"
                 cum_dur = durations[0]
-                parts: list[str] = []
                 for i in range(1, len(normalized_clips)):
                     xf = xfades[i]
-                    v_out = "[vout]" if i == len(normalized_clips) - 1 else f"[vx{i}]"
-                    a_out = "[aout]" if i == len(normalized_clips) - 1 else f"[ax{i}]"
+                    is_last = i == len(normalized_clips) - 1
+                    v_out = "[vout]" if is_last else f"[vx{i}]"
+                    a_out = "[aout]" if is_last else f"[ax{i}]"
                     if xf > 0:
                         xf_dur = min(durations[i - 1] * 0.4, durations[i] * 0.4, xf / float(fps))
                         offset = max(0.0, cum_dur - xf_dur)
-                        parts.append(f"{v_prev}[{i}:v:0]xfade=transition=fade:duration={xf_dur:.6f}:offset={offset:.6f}{v_out}")
+                        parts.append(f"{v_prev}[vn{i}]xfade=transition=fade:duration={xf_dur:.6f}:offset={offset:.6f},settb=AVTB,fps={fps}{v_out}")
                         parts.append(f"{a_prev}[{i}:a:0]acrossfade=d={xf_dur:.6f}:c1=tri:c2=tri{a_out}")
                         cum_dur = cum_dur + durations[i] - xf_dur
                     else:
-                        parts.append(f"{v_prev}[{i}:v:0]concat=n=2:v=1:a=0{v_out}")
+                        parts.append(f"{v_prev}[vn{i}]concat=n=2:v=1:a=0,settb=AVTB,fps={fps}{v_out}")
                         parts.append(f"{a_prev}[{i}:a:0]concat=n=2:v=0:a=1{a_out}")
                         cum_dur += durations[i]
                     v_prev = v_out
