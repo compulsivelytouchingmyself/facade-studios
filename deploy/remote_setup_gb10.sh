@@ -209,6 +209,11 @@ npm install --no-audit --no-fund
 npm run build
 
 # 6. Register supervisor services (auto --highvram for >=64GB & unified-memory GPUs)
+if ! command -v supervisorctl >/dev/null 2>&1; then
+  echo "[facade] Installing supervisor..."
+  apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends supervisor
+fi
+mkdir -p /etc/supervisor/conf.d /workspace/logs
 cat > /etc/supervisor/conf.d/h3-studio.conf <<EOF
 [program:comfyui-h3]
 directory=$COMFY_DIR
@@ -244,6 +249,10 @@ stderr_logfile=/workspace/logs/h3-prompt-rewriter.err.log
 environment=LD_LIBRARY_PATH="$LLAMA_DIR"
 EOF
 
+if ! supervisorctl status >/dev/null 2>&1; then
+  supervisord -c /etc/supervisor/supervisord.conf || true
+  sleep 1
+fi
 supervisorctl reread
 supervisorctl update
 supervisorctl restart h3-prompt-rewriter comfyui-h3 h3-studio || supervisorctl start h3-prompt-rewriter comfyui-h3 h3-studio
