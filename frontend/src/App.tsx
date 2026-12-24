@@ -443,7 +443,7 @@ export default function App() {
     }
   };
 
-  const handleUploadAsset = async (kind: 'picture' | 'audio', e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleUploadAsset = async (kind: 'picture' | 'audio' | 'video', e: React.ChangeEvent<HTMLInputElement>) => {
     if (!project || !e.target.files?.length) return;
     const files = Array.from(e.target.files);
     let updatedProject = project;
@@ -465,7 +465,7 @@ export default function App() {
     }
   };
 
-  const toggleAssetOnShot = async (kind: 'picture' | 'audio', assetId: string) => {
+  const toggleAssetOnShot = async (kind: 'picture' | 'audio' | 'video', assetId: string) => {
     if (!project || !activeShot) return;
     let updatedShot: Shot;
     if (kind === 'picture') {
@@ -475,6 +475,15 @@ export default function App() {
         picture_asset_ids: exists
           ? activeShot.picture_asset_ids.filter((id) => id !== assetId)
           : [...activeShot.picture_asset_ids, assetId],
+      };
+    } else if (kind === 'video') {
+      const currentVids = activeShot.video_asset_ids || [];
+      const exists = currentVids.includes(assetId);
+      updatedShot = {
+        ...activeShot,
+        video_asset_ids: exists
+          ? currentVids.filter((id) => id !== assetId)
+          : [...currentVids, assetId],
       };
     } else {
       const exists = activeShot.audio_asset_ids.includes(assetId);
@@ -1648,13 +1657,17 @@ export default function App() {
                 value={assetRole}
                 onChange={(e) => setAssetRole(e.target.value)}
               />
-              <div className="grid grid-cols-2 gap-1.5">
-                <label className="cursor-pointer text-xs text-center py-1.5 rounded bg-zinc-800 hover:bg-zinc-700">
-                  + Picture Refs
+              <div className="grid grid-cols-3 gap-1.5">
+                <label className="cursor-pointer text-[11px] text-center py-1.5 rounded bg-zinc-800 hover:bg-zinc-700">
+                  + Picture
                   <input type="file" accept="image/*" multiple className="hidden" onChange={(e) => handleUploadAsset('picture', e)} />
                 </label>
-                <label className="cursor-pointer text-xs text-center py-1.5 rounded bg-zinc-800 hover:bg-zinc-700">
-                  + Audio Ref
+                <label className="cursor-pointer text-[11px] text-center py-1.5 rounded bg-zinc-800 hover:bg-zinc-700">
+                  + Video
+                  <input type="file" accept="video/*" className="hidden" onChange={(e) => handleUploadAsset('video', e)} />
+                </label>
+                <label className="cursor-pointer text-[11px] text-center py-1.5 rounded bg-zinc-800 hover:bg-zinc-700">
+                  + Audio
                   <input type="file" accept="audio/*" className="hidden" onChange={(e) => handleUploadAsset('audio', e)} />
                 </label>
               </div>
@@ -1703,13 +1716,47 @@ export default function App() {
               </div>
               {project.assets.some((asset) => asset.kind !== 'picture') && (
                 <div className="space-y-1.5 border-t border-zinc-800 pt-2">
-                  <div className="text-[11px] text-zinc-500">Audio and other references</div>
-                  {project.assets.filter((asset) => asset.kind !== 'picture').map((asset) => {
-                    const attached = asset.kind === 'audio' && activeShot?.audio_asset_ids.includes(asset.id);
+                  <div className="text-[11px] text-zinc-500">Video & audio references (up to 3 videos as &lt;Video 1..3&gt;)</div>
+                  {project.assets.filter((asset) => asset.kind === 'video').map((asset) => {
+                    const vidIds = activeShot?.video_asset_ids || [];
+                    const selectedIndex = vidIds.indexOf(asset.id);
+                    const attached = selectedIndex >= 0;
+                    return (
+                      <div
+                        key={asset.id}
+                        className={`overflow-hidden rounded-lg border text-left ${
+                          attached
+                            ? 'bg-amber-950/40 border-amber-400 ring-1 ring-amber-400/40'
+                            : 'bg-zinc-900 border-zinc-800 hover:border-zinc-600'
+                        }`}
+                      >
+                        <video
+                          controls
+                          preload="metadata"
+                          src={assetMediaUrl(asset.filename)}
+                          className="w-full max-h-28 bg-black"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => toggleAssetOnShot('video', asset.id)}
+                          className="w-full px-2 py-1.5 flex items-center justify-between text-xs"
+                        >
+                          <span className="truncate font-medium">{asset.role || asset.name}</span>
+                          <span className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${
+                            attached ? 'bg-amber-500 text-zinc-950' : 'bg-zinc-800 text-zinc-300'
+                          }`}>
+                            {attached ? `Video ${selectedIndex + 1}` : 'Attach video'}
+                          </span>
+                        </button>
+                      </div>
+                    );
+                  })}
+                  {project.assets.filter((asset) => asset.kind === 'audio').map((asset) => {
+                    const attached = activeShot?.audio_asset_ids.includes(asset.id);
                     return (
                       <button
                         key={asset.id}
-                        onClick={() => asset.kind === 'audio' && toggleAssetOnShot('audio', asset.id)}
+                        onClick={() => toggleAssetOnShot('audio', asset.id)}
                         className={`w-full text-left p-2 rounded border text-xs flex items-center justify-between ${
                           attached ? 'bg-sky-950/60 border-sky-500/60' : 'bg-zinc-900 border-zinc-800'
                         }`}

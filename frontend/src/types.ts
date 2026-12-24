@@ -64,6 +64,7 @@ export interface Shot {
   loras: LoraConfig[];
   picture_asset_ids: string[];
   audio_asset_ids: string[];
+  video_asset_ids?: string[];
   use_album_slice: boolean;
   sections: ShotSections;
   user_prompt: string;
@@ -116,6 +117,7 @@ export interface YoloShotDraft {
   lora_strength: number;
   picture_asset_ids: string[];
   audio_asset_ids: string[];
+  video_asset_ids?: string[];
 }
 
 export interface AssemblyProgress {

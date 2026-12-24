@@ -66,6 +66,7 @@ class Shot(BaseModel):
     loras: list[LoraConfig] = Field(default_factory=list)
     picture_asset_ids: list[str] = Field(default_factory=list)
     audio_asset_ids: list[str] = Field(default_factory=list)
+    video_asset_ids: list[str] = Field(default_factory=list)
     use_album_slice: bool = True
     sections: ShotSections = Field(default_factory=ShotSections)
     user_prompt: str = ""
@@ -176,6 +177,7 @@ class YoloShotItem(BaseModel):
     lora_strength: float = 1.0
     picture_asset_ids: list[str] = Field(default_factory=list)
     audio_asset_ids: list[str] = Field(default_factory=list)
+    video_asset_ids: list[str] = Field(default_factory=list)
 
 
 class YoloRunRequest(BaseModel):

@@ -323,6 +323,12 @@ async def _render_single_shot(project_id: str, shot_id: str, job_epoch: Optional
         if asset and Path(asset.path).is_file():
             aud_rels.append(stage_file_to_comfy_input(asset.path, f"{project_id}/refs"))
 
+    vid_rels: list[str] = []
+    for aid in shot.video_asset_ids:
+        asset = asset_map.get(aid)
+        if asset and Path(asset.path).is_file():
+            vid_rels.append(stage_file_to_comfy_input(asset.path, f"{project_id}/refs"))
+
     prompt_text = enforce_exclusive_audio(prompt_text, len(aud_rels))
     prompt_text = _with_lora_keywords(
         prompt_text,
@@ -425,6 +431,7 @@ async def _render_single_shot(project_id: str, shot_id: str, job_epoch: Optional
                 ],
                 picture_rel_paths=pic_rels,
                 audio_rel_paths=aud_rels,
+                video_rel_paths=vid_rels,
                 filename_prefix=f"h3studio/{project_id}/{shot.id}/{take.id}",
                 continuation_video_rel=cont_rel,
                 overlap_frames=shot.overlap_frames,
@@ -1130,6 +1137,7 @@ async def queue_yolo_run(project_id: str, req: YoloRunRequest):
             loras=loras,
             picture_asset_ids=list(item.picture_asset_ids),
             audio_asset_ids=list(item.audio_asset_ids),
+            video_asset_ids=list(item.video_asset_ids),
             use_album_slice=req.use_album_slice,
             raw_prompt=idea,
             yolo_batch_id=batch_id,

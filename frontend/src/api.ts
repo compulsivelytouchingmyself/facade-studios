@@ -123,6 +123,7 @@ export const api = {
         lora_strength: number;
         picture_asset_ids: string[];
         audio_asset_ids: string[];
+        video_asset_ids?: string[];
       }>;
       megapixels: number;
       aspect_ratio: string;

@@ -253,6 +253,7 @@ def build_h3_workflow_graph(
     picture_rel_paths: list[str],
     audio_rel_paths: list[str],
     filename_prefix: str,
+    video_rel_paths: Optional[list[str]] = None,
     continuation_video_rel: Optional[str] = None,
     overlap_frames: int = 39,
     audio_loader_type: str = "VHS_LoadAudioUpload",
@@ -314,7 +315,7 @@ def build_h3_workflow_graph(
         })
         model_out = [attn_node, 0]
 
-    # 2. Load reference pictures (<Picture 1..9>) and audios (<Audio 1..3>)
+    # 2. Load reference pictures (<Picture 1..9>), videos (<Video 1..3>), and audios (<Audio 1..3>)
     ref_inputs: dict[str, Any] = {
         "clip": [clip_node, 0],
         "prompt": prompt_text,
@@ -329,6 +330,18 @@ def build_h3_workflow_graph(
     for idx, pic_rel in enumerate(picture_rel_paths[:9]):
         img_node = add("LoadImage", {"image": pic_rel})
         ref_inputs[f"ref_images.ref_image_{idx}"] = [img_node, 0]
+
+    for idx, vid_rel in enumerate((video_rel_paths or [])[:3]):
+        vid_node = add("VHS_LoadVideo", {
+            "video": vid_rel,
+            "force_rate": 24,
+            "custom_width": width,
+            "custom_height": height,
+            "frame_load_cap": 0,
+            "skip_first_frames": 0,
+            "select_every_nth": 1,
+        })
+        ref_inputs[f"ref_videos.ref_video_{idx}"] = [vid_node, 0]
 
     for idx, aud_rel in enumerate(audio_rel_paths[:3]):
         if audio_loader_type == "LoadAudio":
