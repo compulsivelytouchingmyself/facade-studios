@@ -6,3 +6,4 @@ httpx==0.28.1
 websockets==14.1
 huggingface_hub>=0.28.0
 pillow>=11.0.0
+numpy>=1.26.0

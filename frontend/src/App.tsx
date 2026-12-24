@@ -10,6 +10,7 @@ import {
   Layers,
   Loader2,
   Music,
+  Palette,
   Play,
   Plus,
   RotateCcw,
@@ -22,7 +23,7 @@ import {
   Zap,
 } from 'lucide-react';
 import { api } from './api';
-import { AssemblyProgress, Project, Shot, SystemStatus, YoloShotDraft } from './types';
+import { AssemblyProgress, ColorMatchStatus, Project, Shot, SystemStatus, YoloShotDraft } from './types';
 
 function formatTime(sec: number): string {
   const m = Math.floor(sec / 60);
@@ -123,7 +124,7 @@ function refinedPromptForShot(shot: Shot): string {
 }
 
 export default function App() {
-  const [workspaceTab, setWorkspaceTab] = useState<'shots' | 'tracks' | 'outputs' | 'settings'>('shots');
+  const [workspaceTab, setWorkspaceTab] = useState<'shots' | 'tracks' | 'outputs' | 'color' | 'settings'>('shots');
   const [status, setStatus] = useState<SystemStatus | null>(null);
   const [projects, setProjects] = useState<Project[]>([]);
   const [project, setProject] = useState<Project | null>(null);
@@ -171,6 +172,13 @@ export default function App() {
   const [yoloImportSummary, setYoloImportSummary] = useState('');
   const [stoppingAll, setStoppingAll] = useState(false);
   const [assemblyProgress, setAssemblyProgress] = useState<AssemblyProgress | null>(null);
+  const [cmStatus, setCmStatus] = useState<ColorMatchStatus | null>(null);
+  const [cmSourceType, setCmSourceType] = useState<'assembled' | 'upload'>('assembled');
+  const [cmUploadedName, setCmUploadedName] = useState('');
+  const [cmSegmentSec, setCmSegmentSec] = useState(12);
+  const [cmMode, setCmMode] = useState<'hero' | 'chain'>('chain');
+  const [cmHeroIndex, setCmHeroIndex] = useState(0);
+  const [cmStrength, setCmStrength] = useState(0.85);
   const [runningYolo, setRunningYolo] = useState(false);
   const [clockNow, setClockNow] = useState(Date.now());
   const projectRef = useRef<Project | null>(null);
@@ -603,6 +611,54 @@ export default function App() {
     return () => window.clearInterval(id);
   }, [project?.id, assemblyProgress?.state]);
 
+  useEffect(() => {
+    if (!project?.id) return;
+    api.getColorMatchStatus(project.id).then(setCmStatus).catch(() => {});
+  }, [project?.id]);
+
+  useEffect(() => {
+    if (!project?.id || cmStatus?.state !== 'running') return;
+    const targetId = project.id;
+    const id = window.setInterval(async () => {
+      try {
+        const st = await api.getColorMatchStatus(targetId);
+        setCmStatus(st);
+      } catch {
+        // ignore transient poll errors
+      }
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [project?.id, cmStatus?.state]);
+
+  const handleUploadColorMatchVideo = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    if (!project || !e.target.files?.[0]) return;
+    try {
+      const res = await api.uploadColorMatchSource(project.id, e.target.files[0]);
+      setCmUploadedName(res.filename);
+      setCmSourceType('upload');
+    } catch (err: any) {
+      setErrorMsg(`Video upload failed: ${err.message}`);
+    } finally {
+      e.target.value = '';
+    }
+  };
+
+  const handleStartColorMatch = async () => {
+    if (!project) return;
+    try {
+      const st = await api.startColorMatch(project.id, {
+        segment_sec: cmSegmentSec,
+        mode: cmMode,
+        hero_index: cmHeroIndex,
+        strength: cmStrength,
+        source_type: cmSourceType,
+      });
+      setCmStatus(st);
+    } catch (err: any) {
+      setErrorMsg(`Color match failed: ${err.message}`);
+    }
+  };
+
   const handleAssemble = async () => {
     if (!project) return;
     try {
@@ -960,6 +1016,7 @@ export default function App() {
           ['shots', 'Shot Studio', Clapperboard],
           ['tracks', 'Track Splitting', Music],
           ['outputs', 'Outputs & Queue', Film],
+          ['color', 'Color Match', Palette],
           ['settings', 'Project Settings', Sparkles],
         ] as const).map(([tab, label, Icon]) => (
           <button
@@ -1917,6 +1974,207 @@ export default function App() {
                 </section>
                 );
               })}
+            </div>
+          </main>
+        )}
+
+        {workspaceTab === 'color' && (
+          <main className="flex-1 overflow-y-auto p-6">
+            <div className="mx-auto max-w-5xl space-y-5">
+              <div>
+                <h2 className="text-lg font-semibold flex items-center gap-2">
+                  <Palette className="w-5 h-5 text-sky-400" /> Color Match (16-bit Hald CLUT)
+                </h2>
+                <p className="text-sm text-zinc-500">
+                  Splits the finished video on exact segment boundaries, computes one locked CIE LAB Hald CLUT per segment (zero mid-segment flicker), applies it in 16-bit rgb48le precision, and stitches the result seamlessly.
+                </p>
+              </div>
+
+              <section className="rounded-xl border border-zinc-800 bg-zinc-900/50 p-4 space-y-4">
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
+                  <div className="space-y-2">
+                    <div className="font-semibold uppercase tracking-wider text-zinc-400">Source Video</div>
+                    <div className="flex gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setCmSourceType('assembled')}
+                        className={`flex-1 py-2 px-3 rounded border text-left ${
+                          cmSourceType === 'assembled'
+                            ? 'bg-sky-950/60 border-sky-500 text-sky-200'
+                            : 'bg-zinc-950 border-zinc-800 text-zinc-400'
+                        }`}
+                      >
+                        <div className="font-medium">Assembled Feature Master</div>
+                        <div className="text-[10px] opacity-75">
+                          {project.assembled_video_url ? 'Ready' : 'Assemble feature first'}
+                        </div>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setCmSourceType('upload')}
+                        className={`flex-1 py-2 px-3 rounded border text-left ${
+                          cmSourceType === 'upload'
+                            ? 'bg-sky-950/60 border-sky-500 text-sky-200'
+                            : 'bg-zinc-950 border-zinc-800 text-zinc-400'
+                        }`}
+                      >
+                        <div className="font-medium">Upload Custom MP4</div>
+                        <div className="text-[10px] truncate opacity-75">
+                          {cmUploadedName || 'Choose any video file'}
+                        </div>
+                      </button>
+                    </div>
+                    {cmSourceType === 'upload' && (
+                      <label className="block cursor-pointer text-center py-2 px-3 rounded border border-dashed border-zinc-700 hover:border-sky-500 text-zinc-300">
+                        <Upload className="w-3.5 h-3.5 inline mr-1.5" />
+                        {cmUploadedName || 'Select MP4 to Color-Match'}
+                        <input type="file" accept="video/*" className="hidden" onChange={handleUploadColorMatchVideo} />
+                      </label>
+                    )}
+                  </div>
+
+                  <div className="space-y-2">
+                    <div className="font-semibold uppercase tracking-wider text-zinc-400">Match Mode</div>
+                    <div className="flex gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setCmMode('chain')}
+                        className={`flex-1 py-2 px-3 rounded border text-left ${
+                          cmMode === 'chain'
+                            ? 'bg-amber-950/50 border-amber-500 text-amber-200'
+                            : 'bg-zinc-950 border-zinc-800 text-zinc-400'
+                        }`}
+                      >
+                        <div className="font-medium">Continuous Chain</div>
+                        <div className="text-[10px] opacity-75">Match first frame → previous last frame</div>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setCmMode('hero')}
+                        className={`flex-1 py-2 px-3 rounded border text-left ${
+                          cmMode === 'hero'
+                            ? 'bg-indigo-950/50 border-indigo-500 text-indigo-200'
+                            : 'bg-zinc-950 border-zinc-800 text-zinc-400'
+                        }`}
+                      >
+                        <div className="font-medium">Hero Reference Frame</div>
+                        <div className="text-[10px] opacity-75">Lock all segments to one hero middle frame</div>
+                      </button>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-4 text-xs pt-2 border-t border-zinc-800">
+                  <label className="space-y-1">
+                    <span className="text-zinc-400">Segment Length (seconds)</span>
+                    <input
+                      type="number" min={2} max={60} step={1}
+                      value={cmSegmentSec}
+                      onChange={(e) => setCmSegmentSec(Math.max(2, Number(e.target.value) || 12))}
+                      className="w-full bg-zinc-950 border border-zinc-800 rounded px-2.5 py-1.5"
+                    />
+                  </label>
+                  <label className="space-y-1">
+                    <span className="text-zinc-400">Match Strength ({Math.round(cmStrength * 100)}%)</span>
+                    <input
+                      type="range" min={0} max={1} step={0.05}
+                      value={cmStrength}
+                      onChange={(e) => setCmStrength(Number(e.target.value))}
+                      className="w-full accent-sky-500 mt-1.5"
+                    />
+                  </label>
+                  <label className={`space-y-1 ${cmMode === 'hero' ? '' : 'opacity-40'}`}>
+                    <span className="text-zinc-400">Hero Segment # (0-based)</span>
+                    <input
+                      type="number" min={0} step={1}
+                      disabled={cmMode !== 'hero'}
+                      value={cmHeroIndex}
+                      onChange={(e) => setCmHeroIndex(Math.max(0, Number(e.target.value) || 0))}
+                      className="w-full bg-zinc-950 border border-zinc-800 rounded px-2.5 py-1.5"
+                    />
+                  </label>
+                </div>
+
+                <div className="flex items-center justify-between gap-3 pt-2">
+                  <div className="text-xs text-zinc-400">
+                    {cmStatus?.state === 'running' && (
+                      <span className="inline-flex items-center gap-2 text-sky-300">
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        <span className="font-mono">{cmStatus.percent}%</span> — {cmStatus.step}
+                      </span>
+                    )}
+                    {cmStatus?.state === 'failed' && <span className="text-rose-400">{cmStatus.error}</span>}
+                    {cmStatus?.state === 'completed' && (
+                      <span className="text-emerald-300 inline-flex items-center gap-1.5">
+                        <CheckCircle2 className="w-3.5 h-3.5" /> {cmStatus.step}
+                      </span>
+                    )}
+                  </div>
+                  <button
+                    onClick={handleStartColorMatch}
+                    disabled={cmStatus?.state === 'running'}
+                    className="px-4 py-2 rounded-lg bg-sky-600 hover:bg-sky-500 disabled:opacity-50 text-xs font-semibold flex items-center gap-1.5"
+                  >
+                    {cmStatus?.state === 'running' ? (
+                      <><Loader2 className="w-3.5 h-3.5 animate-spin" /> Matching {cmStatus.percent}%</>
+                    ) : (
+                      <><Palette className="w-3.5 h-3.5" /> Run Color Match</>
+                    )}
+                  </button>
+                </div>
+
+                {cmStatus?.state === 'running' && (
+                  <div className="w-full h-2 rounded bg-zinc-950 overflow-hidden border border-zinc-800">
+                    <div
+                      className="h-full bg-sky-400 transition-all"
+                      style={{ width: `${Math.max(2, Math.min(100, cmStatus.percent))}%` }}
+                    />
+                  </div>
+                )}
+              </section>
+
+              {cmStatus?.output_url && (
+                <section className="rounded-xl border border-emerald-700/50 bg-emerald-950/25 p-4 space-y-3">
+                  <div className="flex items-center justify-between gap-3">
+                    <div className="text-sm font-semibold text-emerald-300">
+                      Color-Matched Master ({cmStatus.segment_count || 0} segments)
+                    </div>
+                    <a
+                      href={api.colorMatchDownloadUrl(project.id)}
+                      className="px-3 py-1.5 rounded bg-sky-600 hover:bg-sky-500 text-white text-xs font-medium inline-flex items-center gap-1.5"
+                    >
+                      <Download className="w-3.5 h-3.5" /> Download Color-Matched MP4
+                    </a>
+                  </div>
+                  <video controls preload="metadata" src={cmStatus.output_url} className="w-full max-h-[32rem] rounded bg-black" />
+                </section>
+              )}
+
+              {cmStatus?.boundary_previews?.raw_before && (
+                <section className="rounded-xl border border-zinc-800 bg-zinc-900/50 p-4 space-y-3">
+                  <div className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
+                    Boundary Check (Segment 0 End → Segment 1 Start)
+                  </div>
+                  <div className="grid grid-cols-2 gap-3 text-[11px] text-zinc-400">
+                    <div className="space-y-1">
+                      <div>Before: End of Seg 0</div>
+                      <img src={cmStatus.boundary_previews.raw_before} alt="Raw boundary before" loading="lazy" className="w-full rounded border border-zinc-800" />
+                    </div>
+                    <div className="space-y-1">
+                      <div>Before: Start of Seg 1</div>
+                      <img src={cmStatus.boundary_previews.raw_after} alt="Raw boundary after" loading="lazy" className="w-full rounded border border-zinc-800" />
+                    </div>
+                    <div className="space-y-1">
+                      <div className="text-emerald-300">After: End of Seg 0</div>
+                      <img src={cmStatus.boundary_previews.fixed_before} alt="Matched boundary before" loading="lazy" className="w-full rounded border border-emerald-800/60" />
+                    </div>
+                    <div className="space-y-1">
+                      <div className="text-emerald-300">After: Start of Seg 1</div>
+                      <img src={cmStatus.boundary_previews.fixed_after} alt="Matched boundary after" loading="lazy" className="w-full rounded border border-emerald-800/60" />
+                    </div>
+                  </div>
+                </section>
+              )}
             </div>
           </main>
         )}

@@ -24,6 +24,7 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from PIL import Image
 
+from color_matcher import run_color_match_pipeline
 from comfy_runner import (
     COMFY_DIR,
     build_h3_workflow_graph,
@@ -81,6 +82,7 @@ cancelled_shots: set[str] = set()
 stop_all_epoch: int = 0
 active_render_info: dict[str, str] = {"project_id": "", "shot_id": "", "take_id": "", "state": "idle"}
 assembly_status: dict[str, dict] = {}
+color_match_status: dict[str, dict] = {}
 
 
 def _now_iso() -> str:
@@ -1368,6 +1370,133 @@ def download_assembled_feature(project_id: str):
         raise HTTPException(status_code=404, detail="No assembled feature video found yet.")
     safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", (proj.name or project_id).strip()).strip("_") or project_id
     return FileResponse(master, media_type="video/mp4", filename=f"{safe_name}_master.mp4")
+
+
+def _set_color_match_state(project_id: str, **fields) -> dict:
+    current = color_match_status.get(project_id, {
+        "state": "idle",
+        "percent": 0,
+        "step": "",
+        "segment_count": 0,
+        "output_url": None,
+        "mode": "chain",
+        "segment_sec": 12.0,
+        "hero_index": 0,
+        "strength": 0.85,
+        "boundary_previews": {},
+        "error": None,
+    })
+    updated = {**current, **fields}
+    color_match_status[project_id] = updated
+    return updated
+
+
+@app.post("/api/projects/{project_id}/color-match/upload")
+async def upload_color_match_source(project_id: str, file: UploadFile = File(...)):
+    load_project(project_id)
+    cm_dir = _project_dir(project_id) / "color_match"
+    cm_dir.mkdir(parents=True, exist_ok=True)
+    fname = Path(file.filename or "source.mp4").name
+    dst = cm_dir / "uploaded_source.mp4"
+    with dst.open("wb") as handle:
+        while chunk := await file.read(1024 * 1024):
+            handle.write(chunk)
+    return {"status": "ok", "filename": fname, "path": str(dst)}
+
+
+@app.post("/api/projects/{project_id}/color-match/start")
+async def start_color_match(project_id: str, payload: dict):
+    load_project(project_id)
+    cur = color_match_status.get(project_id)
+    if cur and cur.get("state") == "running":
+        return cur
+
+    source_type = str(payload.get("source_type", "assembled"))
+    mode = "hero" if str(payload.get("mode", "chain")) == "hero" else "chain"
+    segment_sec = max(2.0, min(60.0, float(payload.get("segment_sec", 12.0))))
+    hero_index = max(0, int(payload.get("hero_index", 0)))
+    strength = max(0.0, min(1.0, float(payload.get("strength", 0.85))))
+
+    cm_dir = _project_dir(project_id) / "color_match"
+    if source_type == "upload":
+        src_video = cm_dir / "uploaded_source.mp4"
+        if not src_video.is_file():
+            raise HTTPException(status_code=400, detail="Upload a source video first.")
+    else:
+        src_video = _project_dir(project_id) / "final" / "master_feature.mp4"
+        if not src_video.is_file():
+            raise HTTPException(status_code=400, detail="Assemble the feature master first (or upload a video).")
+
+    state = _set_color_match_state(
+        project_id,
+        state="running",
+        percent=1,
+        step="Starting color match…",
+        segment_count=0,
+        output_url=None,
+        mode=mode,
+        segment_sec=segment_sec,
+        hero_index=hero_index,
+        strength=strength,
+        boundary_previews={},
+        error=None,
+    )
+
+    def _run_sync() -> None:
+        try:
+            result = run_color_match_pipeline(
+                src_video=src_video,
+                work_dir=cm_dir,
+                segment_sec=segment_sec,
+                mode=mode,  # type: ignore[arg-type]
+                hero_index=hero_index,
+                strength=strength,
+                media_url_prefix=f"/media/projects/{project_id}/color_match",
+                progress=lambda pct, step: _set_color_match_state(project_id, state="running", percent=pct, step=step),
+            )
+            _set_color_match_state(
+                project_id,
+                state="completed",
+                percent=100,
+                step=f"Color match complete ({result['segment_count']} segments)",
+                segment_count=result["segment_count"],
+                output_url=result["output_url"],
+                boundary_previews=result["boundary_previews"],
+                error=None,
+            )
+        except Exception as exc:
+            _set_color_match_state(project_id, state="failed", step=f"Color match failed: {exc}", error=str(exc))
+
+    asyncio.create_task(asyncio.to_thread(_run_sync))
+    return state
+
+
+@app.get("/api/projects/{project_id}/color-match/status")
+def get_color_match_status(project_id: str):
+    return color_match_status.get(project_id, {
+        "state": "idle",
+        "percent": 0,
+        "step": "",
+        "segment_count": 0,
+        "output_url": None,
+        "mode": "chain",
+        "segment_sec": 12.0,
+        "hero_index": 0,
+        "strength": 0.85,
+        "boundary_previews": {},
+        "error": None,
+    })
+
+
+@app.get("/api/projects/{project_id}/color-match/download")
+def download_color_matched(project_id: str):
+    import re
+    proj = load_project(project_id)
+    out_mp4 = _project_dir(project_id) / "color_match" / "normalized_final.mp4"
+    if not out_mp4.is_file():
+        raise HTTPException(status_code=404, detail="No color-matched video found yet.")
+    safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", (proj.name or project_id).strip()).strip("_") or project_id
+    return FileResponse(out_mp4, media_type="video/mp4", filename=f"{safe_name}_color_matched.mp4")
 
 
 def _is_valid_safetensors(path: Path) -> bool:

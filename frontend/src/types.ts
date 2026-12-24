@@ -125,6 +125,25 @@ export interface AssemblyProgress {
   error?: string | null;
 }
 
+export interface ColorMatchStatus {
+  state: 'idle' | 'running' | 'completed' | 'failed';
+  percent: number;
+  step: string;
+  segment_count?: number;
+  output_url?: string | null;
+  mode?: 'hero' | 'chain';
+  segment_sec?: number;
+  hero_index?: number;
+  strength?: number;
+  boundary_previews?: {
+    raw_before?: string;
+    raw_after?: string;
+    fixed_before?: string;
+    fixed_after?: string;
+  };
+  error?: string | null;
+}
+
 export interface SystemStatus {
   comfy: { online: boolean; error?: string; stats?: any };
   gpu?: GpuStats | null;
