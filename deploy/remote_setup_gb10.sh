@@ -56,11 +56,12 @@ if [[ -z "${H3_COMFY_VRAM_FLAG+x}" ]]; then
 fi
 echo "[facade] Arch=$ARCH ($LLAMA_ARCH) CUDA=$LLAMA_CUDA GPU='$GPU_NAME' sm=${GPU_CAP} text_encoder=$H3_TEXT_ENCODER vram_flag='${H3_COMFY_VRAM_FLAG}'"
 
-if [[ -f /opt/supervisor-scripts/utils/environment.sh ]]; then
-  # Vast injects HF credentials here without placing them in this repository.
-  # shellcheck disable=SC1091
-  source /opt/supervisor-scripts/utils/environment.sh
-fi
+# Export provider-injected tokens (HF_TOKEN, CIVITAI_*) from /etc/environment and Vast's environment.sh
+set -a
+[[ -f /etc/environment ]] && source /etc/environment 2>/dev/null || true
+[[ -f /opt/supervisor-scripts/utils/environment.sh ]] && source /opt/supervisor-scripts/utils/environment.sh 2>/dev/null || true
+set +a
+echo "[facade] Tokens detected: HF_TOKEN=$([[ -n "${HF_TOKEN:-}${HUGGING_FACE_HUB_TOKEN:-}" ]] && echo yes || echo no), CIVITAI=$([[ -n "${CIVITAI_TOKEN:-}${CIVITAI_API_TOKEN:-}${CIVITAI_API_KEY:-}" ]] && echo yes || echo no)"
 
 echo "[facade] Using Python: $($PY --version)"
 mkdir -p "$LORA_DIR" "$PROJECTS_DATA_DIR" "$OUTPUTS_DATA_DIR" /workspace/logs
@@ -253,7 +254,7 @@ environment=PYTHONUNBUFFERED="1"
 
 [program:h3-studio]
 directory=$STUDIO_DIR/backend
-command=/bin/bash -lc '[[ -f /opt/supervisor-scripts/utils/environment.sh ]] && source /opt/supervisor-scripts/utils/environment.sh; export H3_DATA_ROOT="'"$DATA_ROOT"'" H3_LORA_DIR="'"$LORA_DIR"'" H3_COMFY_DIR="'"$COMFY_DIR"'"; mkdir -p "$H3_DATA_ROOT/lora" "$H3_DATA_ROOT/projects" "$H3_DATA_ROOT/outputs"; exec '"$PY"' -m uvicorn app:app --host 0.0.0.0 --port 7860'
+command=/bin/bash -lc 'set -a; [[ -f /etc/environment ]] && source /etc/environment 2>/dev/null || true; [[ -f /opt/supervisor-scripts/utils/environment.sh ]] && source /opt/supervisor-scripts/utils/environment.sh 2>/dev/null || true; set +a; export H3_DATA_ROOT="'"$DATA_ROOT"'" H3_LORA_DIR="'"$LORA_DIR"'" H3_COMFY_DIR="'"$COMFY_DIR"'"; mkdir -p "$H3_DATA_ROOT/lora" "$H3_DATA_ROOT/projects" "$H3_DATA_ROOT/outputs"; exec '"$PY"' -m uvicorn app:app --host 0.0.0.0 --port 7860'
 autostart=true
 autorestart=true
 stdout_logfile=/workspace/logs/h3-studio.log
