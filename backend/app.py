@@ -27,6 +27,7 @@ from PIL import Image
 from color_matcher import run_color_match_pipeline
 from comfy_runner import (
     COMFY_DIR,
+    COMFY_URLS,
     build_h3_workflow_graph,
     comfy_health,
     comfy_object_info,
@@ -182,54 +183,71 @@ def save_project(proj: Project) -> Project:
     return proj
 
 
-def _probe_gpu_stats() -> Optional[dict]:
-    """Query live GB10 GPU utilization, temperature, power, and unified memory."""
+def _probe_all_gpu_stats() -> list[dict]:
+    """Query live utilization, temperature, power, and memory for every attached NVIDIA GPU."""
     try:
         out = subprocess.check_output(
             [
                 "nvidia-smi",
-                "--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw",
+                "--query-gpu=index,name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw",
                 "--format=csv,noheader,nounits",
             ],
             text=True,
             timeout=2.0,
         ).strip()
         if not out:
-            return None
-        parts = [p.strip() for p in out.splitlines()[0].split(",")]
+            return []
+
         def _num(val: str, default: float = 0.0) -> float:
             try:
                 return float(val)
             except Exception:
                 return default
 
-        gpu_util = _num(parts[1]) if len(parts) > 1 else 0.0
-        mem_used_mb = _num(parts[2], -1.0) if len(parts) > 2 else -1.0
-        mem_total_mb = _num(parts[3], -1.0) if len(parts) > 3 else -1.0
-        temp_c = _num(parts[4]) if len(parts) > 4 else 0.0
-        power_w = _num(parts[5]) if len(parts) > 5 else 0.0
+        gpus: list[dict] = []
+        meminfo_cache: Optional[dict[str, float]] = None
+        for line in out.splitlines():
+            parts = [p.strip() for p in line.split(",")]
+            if not parts:
+                continue
+            gpu_idx = int(_num(parts[0], len(gpus)))
+            gpu_name = parts[1] if len(parts) > 1 else f"NVIDIA GPU {gpu_idx}"
+            gpu_util = _num(parts[2]) if len(parts) > 2 else 0.0
+            mem_used_mb = _num(parts[3], -1.0) if len(parts) > 3 else -1.0
+            mem_total_mb = _num(parts[4], -1.0) if len(parts) > 4 else -1.0
+            temp_c = _num(parts[5]) if len(parts) > 5 else 0.0
+            power_w = _num(parts[6]) if len(parts) > 6 else 0.0
 
-        # GB10 unified memory often reports N/A in nvidia-smi; fall back to /proc/meminfo
-        if mem_total_mb <= 0 and Path("/proc/meminfo").is_file():
-            meminfo = {}
-            for line in Path("/proc/meminfo").read_text().splitlines():
-                if ":" in line:
-                    k, v = line.split(":", 1)
-                    meminfo[k.strip()] = float(v.strip().split()[0]) / 1024.0  # MB
-            mem_total_mb = meminfo.get("MemTotal", 0.0)
-            mem_avail_mb = meminfo.get("MemAvailable", 0.0)
-            mem_used_mb = max(0.0, mem_total_mb - mem_avail_mb)
+            # GB10 unified memory often reports N/A in nvidia-smi; fall back to /proc/meminfo
+            if mem_total_mb <= 0 and Path("/proc/meminfo").is_file():
+                if meminfo_cache is None:
+                    meminfo_cache = {}
+                    for mline in Path("/proc/meminfo").read_text().splitlines():
+                        if ":" in mline:
+                            k, v = mline.split(":", 1)
+                            meminfo_cache[k.strip()] = float(v.strip().split()[0]) / 1024.0
+                mem_total_mb = meminfo_cache.get("MemTotal", 0.0)
+                mem_avail_mb = meminfo_cache.get("MemAvailable", 0.0)
+                mem_used_mb = max(0.0, mem_total_mb - mem_avail_mb)
 
-        return {
-            "name": parts[0] if parts else "NVIDIA GB10",
-            "gpu_util": round(gpu_util, 1),
-            "mem_used_gb": round(max(0.0, mem_used_mb) / 1024.0, 1),
-            "mem_total_gb": round(max(0.0, mem_total_mb) / 1024.0, 1),
-            "temp_c": round(temp_c, 0),
-            "power_w": round(power_w, 1),
-        }
+            gpus.append({
+                "index": gpu_idx,
+                "name": gpu_name,
+                "gpu_util": round(gpu_util, 1),
+                "mem_used_gb": round(max(0.0, mem_used_mb) / 1024.0, 1),
+                "mem_total_gb": round(max(0.0, mem_total_mb) / 1024.0, 1),
+                "temp_c": round(temp_c, 0),
+                "power_w": round(power_w, 1),
+            })
+        return gpus
     except Exception:
-        return None
+        return []
+
+
+def _probe_gpu_stats() -> Optional[dict]:
+    """Return primary GPU stats (backwards-compatible single-GPU payload)."""
+    gpus = _probe_all_gpu_stats()
+    return gpus[0] if gpus else None
 
 
 def _sync_project_to_hf_sync(project_id: str) -> Project:
@@ -289,8 +307,14 @@ def _mux_soundtrack_onto_take(video_src: Path, audio_src: Path, dst_mp4: Path, s
     )
 
 
-async def _render_single_shot(project_id: str, shot_id: str, job_epoch: Optional[int] = None) -> Optional[str]:
-    """Render all queued takes for one shot; returns the first completed take_id (or approved_take_id)."""
+async def _render_single_shot(
+    project_id: str,
+    shot_id: str,
+    job_epoch: Optional[int] = None,
+    comfy_url: Optional[str] = None,
+    only_take_id: Optional[str] = None,
+) -> Optional[str]:
+    """Render queued take(s) for one shot on `comfy_url`; supports parallel per-take workers."""
     if job_epoch is not None and job_epoch != stop_all_epoch:
         return None
     cancelled_shots.discard(shot_id)
@@ -363,7 +387,7 @@ async def _render_single_shot(project_id: str, shot_id: str, job_epoch: Optional
 
     audio_loader_type = "VHS_LoadAudioUpload"
     try:
-        info = await comfy_object_info("VHS_LoadAudioUpload")
+        info = await comfy_object_info("VHS_LoadAudioUpload", comfy_url=comfy_url)
         if "VHS_LoadAudioUpload" not in info:
             audio_loader_type = "LoadAudio"
     except Exception:
@@ -371,7 +395,10 @@ async def _render_single_shot(project_id: str, shot_id: str, job_epoch: Optional
 
     first_completed_id: Optional[str] = None
     initial_approved_take_id = shot.approved_take_id
-    target_take_ids = [t.id for t in shot.takes if t.status == "queued"]
+    if only_take_id:
+        target_take_ids = [only_take_id]
+    else:
+        target_take_ids = [t.id for t in shot.takes if t.status == "queued"]
     for t in shot.takes:
         if t.status == "completed":
             first_completed_id = first_completed_id or t.id
@@ -437,7 +464,7 @@ async def _render_single_shot(project_id: str, shot_id: str, job_epoch: Optional
                 overlap_frames=shot.overlap_frames,
                 audio_loader_type=audio_loader_type,
             )
-            outputs = await submit_and_wait(graph)
+            outputs = await submit_and_wait(graph, comfy_url=comfy_url)
             out_src = outputs[0]
             take_dir = _project_dir(project_id) / "shots" / shot.id
             take_dir.mkdir(parents=True, exist_ok=True)
@@ -479,7 +506,10 @@ async def _render_single_shot(project_id: str, shot_id: str, job_epoch: Optional
         save_project(proj)
 
     if shot_id not in cancelled_shots:
-        if shot.approved_take_id:
+        still_pending = any(t.status in ("queued", "running") for t in shot.takes)
+        if still_pending and only_take_id:
+            shot.status = "rendering"
+        elif shot.approved_take_id:
             shot.status = "approved"
         else:
             any_ok = any(t.status == "completed" for t in shot.takes)
@@ -488,7 +518,13 @@ async def _render_single_shot(project_id: str, shot_id: str, job_epoch: Optional
     return shot.approved_take_id or first_completed_id
 
 
-async def _run_yolo_batch(project_id: str, shot_ids: list[str], auto_assemble: bool, job_epoch: Optional[int] = None) -> None:
+async def _run_yolo_batch(
+    project_id: str,
+    shot_ids: list[str],
+    auto_assemble: bool,
+    job_epoch: Optional[int] = None,
+    comfy_url: Optional[str] = None,
+) -> None:
     """Execute a full YOLO continuous chain: enhance prompt -> 1 take -> approve -> chain overlap."""
     first_proj = load_project(project_id)
     first_shot = next((s for s in first_proj.shots if s.id == shot_ids[0]), None) if shot_ids else None
@@ -563,7 +599,7 @@ async def _run_yolo_batch(project_id: str, shot_ids: list[str], auto_assemble: b
                 pass
         save_project(proj)
 
-        take_id = await _render_single_shot(project_id, sid, job_epoch=job_epoch)
+        take_id = await _render_single_shot(project_id, sid, job_epoch=job_epoch, comfy_url=comfy_url)
         if (job_epoch is not None and job_epoch != stop_all_epoch) or not take_id:
             return
 
@@ -590,8 +626,19 @@ async def _run_yolo_batch(project_id: str, shot_ids: list[str], auto_assemble: b
         except Exception:
             pass
 
-async def _render_worker() -> None:
-    """Single-GPU background worker executing normal and YOLO render jobs."""
+active_workers: dict[str, dict[str, str]] = {}
+
+
+def _refresh_active_render_info() -> None:
+    if active_workers:
+        first = next(iter(active_workers.values()))
+        active_render_info.update(first)
+    else:
+        active_render_info.update({"project_id": "", "shot_id": "", "take_id": "", "state": "idle"})
+
+
+async def _render_worker(comfy_url: str) -> None:
+    """Background worker pinned to one ComfyUI GPU endpoint."""
     while True:
         job = await render_queue.get()
         try:
@@ -600,15 +647,31 @@ async def _render_worker() -> None:
             job_epoch = job.get("epoch")
             if job_epoch is not None and job_epoch != stop_all_epoch:
                 continue
+            active_workers[comfy_url] = {
+                "project_id": project_id,
+                "shot_id": job.get("shot_id", ""),
+                "take_id": job.get("take_id", ""),
+                "state": "rendering",
+            }
+            _refresh_active_render_info()
             if kind == "yolo":
                 await _run_yolo_batch(
                     project_id=project_id,
                     shot_ids=job["shot_ids"],
                     auto_assemble=bool(job.get("auto_assemble", True)),
                     job_epoch=job_epoch,
+                    comfy_url=comfy_url,
+                )
+            elif kind == "take":
+                await _render_single_shot(
+                    project_id,
+                    job["shot_id"],
+                    job_epoch=job_epoch,
+                    comfy_url=comfy_url,
+                    only_take_id=job.get("take_id"),
                 )
             else:
-                await _render_single_shot(project_id, job["shot_id"], job_epoch=job_epoch)
+                await _render_single_shot(project_id, job["shot_id"], job_epoch=job_epoch, comfy_url=comfy_url)
             if job_epoch is not None and job_epoch != stop_all_epoch:
                 continue
             proj = load_project(project_id)
@@ -638,7 +701,8 @@ async def _render_worker() -> None:
         except Exception:
             pass
         finally:
-            active_render_info.update({"project_id": "", "shot_id": "", "take_id": "", "state": "idle"})
+            active_workers.pop(comfy_url, None)
+            _refresh_active_render_info()
             render_queue.task_done()
 
 
@@ -646,9 +710,10 @@ async def _render_worker() -> None:
 async def lifespan(_app: FastAPI):
     PROJECTS_DIR.mkdir(parents=True, exist_ok=True)
     _catalog_entries()
-    worker = asyncio.create_task(_render_worker())
+    workers = [asyncio.create_task(_render_worker(url)) for url in COMFY_URLS]
     yield
-    worker.cancel()
+    for w in workers:
+        w.cancel()
 
 
 app = FastAPI(title="Facade Studios", lifespan=lifespan)
@@ -732,9 +797,12 @@ async def system_status():
                 available_set.add(rel)
     available_loras = sorted(available_set)
     catalog = _catalog_entries()
+    gpus = _probe_all_gpu_stats()
     return {
         "comfy": comfy,
-        "gpu": _probe_gpu_stats(),
+        "gpu": gpus[0] if gpus else None,
+        "gpus": gpus,
+        "comfy_urls": COMFY_URLS,
         "queue_depth": render_queue.qsize(),
         "active_render": active_render_info,
         "available_unets": available_unets,
@@ -1071,17 +1139,26 @@ async def queue_shot_render(project_id: str, shot_id: str, req: RenderShotReques
 
     n = max(1, min(8, int(req.num_takes)))
     start_idx = len(shot.takes)
-    shot.takes.extend(
+    new_takes = [
         TakeResult(
             id=f"take-{start_idx + i + 1}-{uuid.uuid4().hex[:6]}",
             seed=base_seed + i * 1000,
             status="queued",
         )
         for i in range(n)
-    )
+    ]
+    shot.takes.extend(new_takes)
     shot.status = "rendering"
     save_project(proj)
-    await render_queue.put({"kind": "normal", "project_id": project_id, "shot_id": shot_id, "epoch": stop_all_epoch})
+    # Dispatch one job per take so multi-GPU workers render takes in parallel.
+    for take in new_takes:
+        await render_queue.put({
+            "kind": "take",
+            "project_id": project_id,
+            "shot_id": shot_id,
+            "take_id": take.id,
+            "epoch": stop_all_epoch,
+        })
     return proj
 
 

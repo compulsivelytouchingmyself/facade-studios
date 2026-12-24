@@ -102,6 +102,7 @@ export interface Project {
 }
 
 export interface GpuStats {
+  index?: number;
   name: string;
   gpu_util: number;
   mem_used_gb: number;
@@ -151,8 +152,10 @@ export interface ColorMatchStatus {
 }
 
 export interface SystemStatus {
-  comfy: { online: boolean; error?: string; stats?: any };
+  comfy: { online: boolean; error?: string; stats?: any; worker_count?: number; online_count?: number };
   gpu?: GpuStats | null;
+  gpus?: GpuStats[];
+  comfy_urls?: string[];
   queue_depth: number;
   active_render: { project_id: string; shot_id: string; take_id: string; state: string };
   available_unets: string[];

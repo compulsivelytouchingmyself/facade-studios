@@ -943,7 +943,9 @@ export default function App() {
           <Clapperboard className="w-5 h-5 text-sky-400" />
           <span className="font-semibold tracking-tight">Facade Studios</span>
           <span className="text-xs px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
-            {status?.gpu?.name || 'CUDA Studio'}
+            {(status?.gpus?.length || 0) > 1
+              ? `${status!.gpus!.length}× ${status!.gpus![0].name}`
+              : (status?.gpu?.name || 'CUDA Studio')}
           </span>
           <select
             className="bg-zinc-900 border border-zinc-700 rounded px-2.5 py-1 text-sm"
@@ -2444,41 +2446,46 @@ export default function App() {
         </>
       )}
 
-      {/* Corner GPU Monitor */}
-      {status?.gpu && (
-        <div className="fixed bottom-3 right-3 w-64 rounded-lg bg-zinc-900/95 border border-zinc-700/80 shadow-xl backdrop-blur p-2.5 text-[11px] space-y-1.5 z-50">
-          <div className="flex items-center justify-between">
-            <span className="font-semibold text-zinc-200 flex items-center gap-1.5">
-              <Cpu className="w-3.5 h-3.5 text-emerald-400" /> {status.gpu.name}
-            </span>
-            <span className="font-mono text-emerald-300">{status.gpu.gpu_util}%</span>
-          </div>
-          <svg viewBox="0 0 120 24" className="w-full h-6 bg-zinc-950 rounded border border-zinc-800/80">
-            <polyline
-              fill="none"
-              stroke="#34d399"
-              strokeWidth="1.5"
-              points={(gpuHistory.length ? gpuHistory : [status.gpu.gpu_util])
-                .map((v, i, arr) => `${(i / Math.max(1, arr.length - 1)) * 120},${22 - (v / 100) * 20}`)
-                .join(' ')}
-            />
-          </svg>
-          <div className="space-y-1">
-            <div className="flex justify-between text-zinc-400">
-              <span>Unified Mem</span>
-              <span className="font-mono text-zinc-200">{status.gpu.mem_used_gb} / {status.gpu.mem_total_gb} GB</span>
+      {/* Corner GPU Monitor (supports single and multi-GPU hosts) */}
+      {((status?.gpus && status.gpus.length > 0) ? status.gpus : (status?.gpu ? [status.gpu] : [])).length > 0 && (
+        <div className="fixed bottom-3 right-3 w-72 rounded-lg bg-zinc-900/95 border border-zinc-700/80 shadow-xl backdrop-blur p-2.5 text-[11px] space-y-2 z-50">
+          {((status?.gpus && status.gpus.length > 0) ? status.gpus : [status!.gpu!]).map((gpu, idx) => (
+            <div key={gpu.index ?? idx} className={idx > 0 ? 'pt-2 border-t border-zinc-800 space-y-1' : 'space-y-1'}>
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-semibold text-zinc-200 flex items-center gap-1.5 truncate">
+                  <Cpu className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                  {(status?.gpus?.length || 0) > 1 ? `GPU ${gpu.index ?? idx}` : gpu.name}
+                </span>
+                <span className="font-mono text-emerald-300">{gpu.gpu_util}%</span>
+              </div>
+              {(status?.gpus?.length || 0) <= 1 && (
+                <svg viewBox="0 0 120 24" className="w-full h-6 bg-zinc-950 rounded border border-zinc-800/80">
+                  <polyline
+                    fill="none"
+                    stroke="#34d399"
+                    strokeWidth="1.5"
+                    points={(gpuHistory.length ? gpuHistory : [gpu.gpu_util])
+                      .map((v, i, arr) => `${(i / Math.max(1, arr.length - 1)) * 120},${22 - (v / 100) * 20}`)
+                      .join(' ')}
+                  />
+                </svg>
+              )}
+              <div className="flex justify-between text-zinc-400">
+                <span>{(status?.gpus?.length || 0) > 1 ? 'VRAM' : 'Mem'}</span>
+                <span className="font-mono text-zinc-200">{gpu.mem_used_gb} / {gpu.mem_total_gb} GB</span>
+              </div>
+              <div className="w-full h-1.5 rounded bg-zinc-800 overflow-hidden">
+                <div
+                  className="h-full bg-sky-400 transition-all"
+                  style={{ width: `${Math.min(100, (gpu.mem_used_gb / Math.max(1, gpu.mem_total_gb)) * 100)}%` }}
+                />
+              </div>
+              <div className="flex justify-between text-zinc-500">
+                <span>{gpu.temp_c}°C</span>
+                <span>{gpu.power_w}W</span>
+              </div>
             </div>
-            <div className="w-full h-1.5 rounded bg-zinc-800 overflow-hidden">
-              <div
-                className="h-full bg-sky-400 transition-all"
-                style={{ width: `${Math.min(100, (status.gpu.mem_used_gb / Math.max(1, status.gpu.mem_total_gb)) * 100)}%` }}
-              />
-            </div>
-            <div className="flex justify-between text-zinc-500">
-              <span>{status.gpu.temp_c}°C</span>
-              <span>{status.gpu.power_w}W</span>
-            </div>
-          </div>
+          ))}
         </div>
       )}
     </div>

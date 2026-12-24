@@ -16,6 +16,11 @@ import httpx
 
 
 COMFY_URL = os.environ.get("H3_COMFY_URL", "http://127.0.0.1:8188").rstrip("/")
+COMFY_URLS: list[str] = [
+    u.strip().rstrip("/")
+    for u in os.environ.get("H3_COMFY_URLS", "").split(",")
+    if u.strip()
+] or [COMFY_URL]
 COMFY_DIR = Path(os.environ.get("H3_COMFY_DIR", "/workspace/ComfyUI")).expanduser()
 COMFY_INPUT_DIR = COMFY_DIR / "input"
 COMFY_OUTPUT_DIR = COMFY_DIR / "output"
@@ -100,29 +105,45 @@ def resolution_from_mp(megapixels: float, aspect_ratio: str) -> tuple[int, int]:
     return max(256, w), max(256, h)
 
 
-async def comfy_health() -> dict[str, Any]:
-    """Check if headless ComfyUI is reachable and return system_stats."""
-    try:
-        async with httpx.AsyncClient(timeout=4.0) as client:
-            resp = await client.get(f"{COMFY_URL}/system_stats")
-            resp.raise_for_status()
-            return {"online": True, "stats": resp.json()}
-    except Exception as exc:
-        return {"online": False, "error": str(exc)}
+async def comfy_health(comfy_url: Optional[str] = None) -> dict[str, Any]:
+    """Check if headless ComfyUI worker(s) are reachable and return system_stats."""
+    urls = [comfy_url.rstrip("/")] if comfy_url else COMFY_URLS
+    online_workers: list[dict[str, Any]] = []
+    errors: list[str] = []
+    async with httpx.AsyncClient(timeout=4.0) as client:
+        for url in urls:
+            try:
+                resp = await client.get(f"{url}/system_stats")
+                resp.raise_for_status()
+                online_workers.append({"url": url, "online": True, "stats": resp.json()})
+            except Exception as exc:
+                errors.append(f"{url}: {exc}")
+    if online_workers:
+        return {
+            "online": True,
+            "stats": online_workers[0]["stats"],
+            "workers": online_workers,
+            "worker_count": len(urls),
+            "online_count": len(online_workers),
+        }
+    return {"online": False, "error": "; ".join(errors) or "No ComfyUI workers reachable"}
 
 
-async def interrupt_comfy() -> None:
-    """Interrupt any running ComfyUI execution and clear pending ComfyUI queue."""
-    try:
-        async with httpx.AsyncClient(timeout=5.0) as client:
-            await client.post(f"{COMFY_URL}/interrupt")
-            await client.post(f"{COMFY_URL}/queue", json={"clear": True})
-    except Exception:
-        pass
+async def interrupt_comfy(comfy_url: Optional[str] = None) -> None:
+    """Interrupt running ComfyUI execution and clear pending queues across one or all workers."""
+    urls = [comfy_url.rstrip("/")] if comfy_url else COMFY_URLS
+    async with httpx.AsyncClient(timeout=5.0) as client:
+        for url in urls:
+            try:
+                await client.post(f"{url}/interrupt")
+                await client.post(f"{url}/queue", json={"clear": True})
+            except Exception:
+                pass
 
 
-async def comfy_object_info(node_name: Optional[str] = None) -> dict[str, Any]:
-    url = f"{COMFY_URL}/object_info/{node_name}" if node_name else f"{COMFY_URL}/object_info"
+async def comfy_object_info(node_name: Optional[str] = None, comfy_url: Optional[str] = None) -> dict[str, Any]:
+    base = (comfy_url or COMFY_URLS[0]).rstrip("/")
+    url = f"{base}/object_info/{node_name}" if node_name else f"{base}/object_info"
     async with httpx.AsyncClient(timeout=10.0) as client:
         resp = await client.get(url)
         resp.raise_for_status()
@@ -463,12 +484,17 @@ def build_h3_workflow_graph(
     return g
 
 
-async def submit_and_wait(graph: dict[str, Any], timeout_sec: float = 1800.0) -> list[Path]:
-    """Queue a workflow graph on headless ComfyUI and poll /history until output files exist."""
+async def submit_and_wait(
+    graph: dict[str, Any],
+    timeout_sec: float = 1800.0,
+    comfy_url: Optional[str] = None,
+) -> list[Path]:
+    """Queue a workflow graph on a headless ComfyUI worker and poll /history until output files exist."""
+    base = (comfy_url or COMFY_URLS[0]).rstrip("/")
     client_id = str(uuid.uuid4())
     async with httpx.AsyncClient(timeout=30.0) as client:
         resp = await client.post(
-            f"{COMFY_URL}/prompt",
+            f"{base}/prompt",
             json={"prompt": graph, "client_id": client_id},
         )
         if resp.status_code != 200:
@@ -478,7 +504,7 @@ async def submit_and_wait(graph: dict[str, Any], timeout_sec: float = 1800.0) ->
     deadline = time.monotonic() + timeout_sec
     async with httpx.AsyncClient(timeout=15.0) as client:
         while time.monotonic() < deadline:
-            hist_resp = await client.get(f"{COMFY_URL}/history/{prompt_id}")
+            hist_resp = await client.get(f"{base}/history/{prompt_id}")
             if hist_resp.status_code == 200:
                 data = hist_resp.json()
                 if prompt_id in data:

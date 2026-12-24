@@ -248,16 +248,42 @@ if ! command -v supervisorctl >/dev/null 2>&1; then
   apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends supervisor
 fi
 mkdir -p /etc/supervisor/conf.d /workspace/logs
-cat > /etc/supervisor/conf.d/h3-studio.conf <<EOF
-[program:comfyui-h3]
+GPU_COUNT="$(nvidia-smi -L 2>/dev/null | wc -l | tr -d ' ')"
+GPU_COUNT="${GPU_COUNT:-1}"
+if [[ ! "$GPU_COUNT" =~ ^[0-9]+$ ]] || [[ "$GPU_COUNT" -lt 1 ]]; then
+  GPU_COUNT=1
+fi
+echo "[facade] Detected $GPU_COUNT GPU(s)"
+
+COMFY_URLS=""
+COMFY_PROGRAMS=""
+CONF_OUT=""
+for ((gi=0; gi<GPU_COUNT; gi++)); do
+  PORT=$((8188 + gi))
+  PROG_NAME="comfyui-h3"
+  if [[ "$GPU_COUNT" -gt 1 ]]; then
+    PROG_NAME="comfyui-h3-$gi"
+  fi
+  COMFY_PROGRAMS="${COMFY_PROGRAMS} ${PROG_NAME}"
+  if [[ -z "$COMFY_URLS" ]]; then
+    COMFY_URLS="http://127.0.0.1:$PORT"
+  else
+    COMFY_URLS="${COMFY_URLS},http://127.0.0.1:$PORT"
+  fi
+  CONF_OUT="${CONF_OUT}
+[program:$PROG_NAME]
 directory=$COMFY_DIR
-command=$PY main.py --listen 127.0.0.1 --port 8188 ${H3_COMFY_VRAM_FLAG} --disable-auto-launch
+command=$PY main.py --listen 127.0.0.1 --port $PORT ${H3_COMFY_VRAM_FLAG} --disable-auto-launch
 autostart=true
 autorestart=true
-stdout_logfile=/workspace/logs/comfyui-h3.log
-stderr_logfile=/workspace/logs/comfyui-h3.err.log
-environment=PYTHONUNBUFFERED="1"
+stdout_logfile=/workspace/logs/$PROG_NAME.log
+stderr_logfile=/workspace/logs/$PROG_NAME.err.log
+environment=PYTHONUNBUFFERED=\"1\",CUDA_VISIBLE_DEVICES=\"$gi\"
+"
+done
 
+cat > /etc/supervisor/conf.d/h3-studio.conf <<EOF
+$CONF_OUT
 [program:h3-studio]
 directory=$STUDIO_DIR/backend
 command=/bin/bash -lc 'set -a; [[ -f /etc/environment ]] && source /etc/environment 2>/dev/null || true; [[ -f /opt/supervisor-scripts/utils/environment.sh ]] && source /opt/supervisor-scripts/utils/environment.sh 2>/dev/null || true; set +a; export H3_DATA_ROOT="$DATA_ROOT" H3_LORA_DIR="$LORA_DIR" H3_COMFY_DIR="$COMFY_DIR"; mkdir -p "$LORA_DIR" "$PROJECTS_DATA_DIR" "$OUTPUTS_DATA_DIR"; exec $PY -m uvicorn app:app --host 0.0.0.0 --port 7860'
@@ -265,7 +291,7 @@ autostart=true
 autorestart=true
 stdout_logfile=/workspace/logs/h3-studio.log
 stderr_logfile=/workspace/logs/h3-studio.err.log
-environment=PYTHONUNBUFFERED="1",H3_COMFY_DIR="$COMFY_DIR",H3_DATA_ROOT="$DATA_ROOT",H3_LORA_DIR="$LORA_DIR",H3_COMFY_URL="http://127.0.0.1:8188",H3_LLM_BASE_URL="http://127.0.0.1:8001/v1",H3_LLM_MODEL="h3-ref2va-rewriter",H3_TEXT_ENCODER="$H3_TEXT_ENCODER"
+environment=PYTHONUNBUFFERED="1",H3_COMFY_DIR="$COMFY_DIR",H3_DATA_ROOT="$DATA_ROOT",H3_LORA_DIR="$LORA_DIR",H3_COMFY_URL="http://127.0.0.1:8188",H3_COMFY_URLS="$COMFY_URLS",H3_LLM_BASE_URL="http://127.0.0.1:8001/v1",H3_LLM_MODEL="h3-ref2va-rewriter",H3_TEXT_ENCODER="$H3_TEXT_ENCODER"
 EOF
 
 cat > /etc/supervisor/conf.d/h3-prompt-rewriter.conf <<EOF
@@ -280,7 +306,7 @@ stopsignal=TERM
 stopwaitsecs=30
 stdout_logfile=/workspace/logs/h3-prompt-rewriter.log
 stderr_logfile=/workspace/logs/h3-prompt-rewriter.err.log
-environment=LD_LIBRARY_PATH="$LLAMA_DIR"
+environment=LD_LIBRARY_PATH="$LLAMA_DIR",CUDA_VISIBLE_DEVICES="0"
 EOF
 
 if ! supervisorctl status >/dev/null 2>&1; then
@@ -289,6 +315,7 @@ if ! supervisorctl status >/dev/null 2>&1; then
 fi
 supervisorctl reread
 supervisorctl update
-supervisorctl restart h3-prompt-rewriter comfyui-h3 h3-studio || supervisorctl start h3-prompt-rewriter comfyui-h3 h3-studio
+# shellcheck disable=SC2086
+supervisorctl restart h3-prompt-rewriter${COMFY_PROGRAMS} h3-studio || supervisorctl start h3-prompt-rewriter${COMFY_PROGRAMS} h3-studio
 
 echo "[facade] Facade Studios is live on port 7860."
