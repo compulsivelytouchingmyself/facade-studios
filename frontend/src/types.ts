@@ -117,6 +117,14 @@ export interface YoloShotDraft {
   audio_asset_ids: string[];
 }
 
+export interface AssemblyProgress {
+  state: 'idle' | 'running' | 'completed' | 'failed';
+  percent: number;
+  step: string;
+  video_url?: string | null;
+  error?: string | null;
+}
+
 export interface SystemStatus {
   comfy: { online: boolean; error?: string; stats?: any };
   gpu?: GpuStats | null;
@@ -126,5 +134,6 @@ export interface SystemStatus {
   available_loras: string[];
   lora_catalog: LoraCatalogEntry[];
   lora_catalog_path: string;
+  assembly?: Record<string, AssemblyProgress>;
   data_root: string;
 }

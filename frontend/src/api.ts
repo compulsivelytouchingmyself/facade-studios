@@ -1,4 +1,4 @@
-import { Project, Shot, ShotSections, SystemStatus } from './types';
+import { AssemblyProgress, Project, Shot, ShotSections, SystemStatus } from './types';
 
 async function jsonFetch<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, init);
@@ -152,6 +152,15 @@ export const api = {
 
   assembleFeature: (projectId: string) =>
     jsonFetch<Project>(`/api/projects/${projectId}/assemble`, { method: 'POST' }),
+
+  startAssemble: (projectId: string) =>
+    jsonFetch<AssemblyProgress>(`/api/projects/${projectId}/assemble/start`, { method: 'POST' }),
+
+  getAssembleStatus: (projectId: string) =>
+    jsonFetch<AssemblyProgress>(`/api/projects/${projectId}/assemble/status`),
+
+  assembleDownloadUrl: (projectId: string) =>
+    `/api/projects/${projectId}/assemble/download`,
 
   downloadLora: (source: string, commonName: string, mandatoryKeywords: string, filename?: string) =>
     jsonFetch<{ status: string; lora_name: string; common_name: string; mandatory_keywords: string; source_kind: string; display_name: string }>('/api/loras/download', {

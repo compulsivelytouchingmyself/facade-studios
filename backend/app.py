@@ -8,6 +8,8 @@ import os
 import random
 import shutil
 import subprocess
+import tempfile
+import threading
 import time
 import uuid
 from contextlib import asynccontextmanager
@@ -78,6 +80,7 @@ render_queue: asyncio.Queue[dict] = asyncio.Queue()
 cancelled_shots: set[str] = set()
 stop_all_epoch: int = 0
 active_render_info: dict[str, str] = {"project_id": "", "shot_id": "", "take_id": "", "state": "idle"}
+assembly_status: dict[str, dict] = {}
 
 
 def _now_iso() -> str:
@@ -120,13 +123,40 @@ def load_project(project_id: str) -> Project:
     return Project.model_validate_json(p.read_text(encoding="utf-8"))
 
 
+_project_save_locks_guard = threading.Lock()
+_project_save_locks: dict[str, threading.Lock] = {}
+
+
+def _get_project_lock(project_id: str) -> threading.Lock:
+    with _project_save_locks_guard:
+        lock = _project_save_locks.get(project_id)
+        if lock is None:
+            lock = threading.Lock()
+            _project_save_locks[project_id] = lock
+        return lock
+
+
 def save_project(proj: Project) -> Project:
-    proj.updated_at = _now_iso()
-    p = _project_json(proj.id)
-    p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_suffix(".json.tmp")
-    tmp.write_text(proj.model_dump_json(indent=2) + "\n", encoding="utf-8")
-    os.replace(tmp, p)
+    with _get_project_lock(proj.id):
+        proj.updated_at = _now_iso()
+        p = _project_json(proj.id)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        payload = proj.model_dump_json(indent=2) + "\n"
+        fd, tmp_name = tempfile.mkstemp(prefix="project.json.", suffix=".tmp", dir=p.parent)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(payload)
+                f.flush()
+                os.fsync(f.fileno())
+            os.chmod(tmp_name, 0o664)
+            os.replace(tmp_name, p)
+        except Exception:
+            try:
+                if os.path.exists(tmp_name):
+                    os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
     return proj
 
 
@@ -666,6 +696,7 @@ async def system_status():
             for entry in catalog
         ],
         "lora_catalog_path": str(LORA_CATALOG_PATH),
+        "assembly": assembly_status,
         "data_root": str(DATA_ROOT),
     }
 
@@ -1210,6 +1241,19 @@ def _normalize_assembly_clip(src: Path, dst: Path, shot: Shot, fps: int = 24) ->
     )
 
 
+def _set_assembly_state(project_id: str, **fields) -> dict:
+    current = assembly_status.get(project_id, {
+        "state": "idle",
+        "percent": 0,
+        "step": "",
+        "video_url": None,
+        "error": None,
+    })
+    updated = {**current, **fields}
+    assembly_status[project_id] = updated
+    return updated
+
+
 @app.post("/api/projects/{project_id}/assemble", response_model=Project)
 def assemble_feature(project_id: str):
     proj = load_project(project_id)
@@ -1221,48 +1265,109 @@ def assemble_feature(project_id: str):
         if t and t.video_path and Path(t.video_path).is_file():
             approved_clips.append((s, Path(t.video_path)))
     if not approved_clips:
+        _set_assembly_state(project_id, state="failed", percent=0, step="No approved takes to assemble.", error="No approved takes to assemble.")
         raise HTTPException(status_code=400, detail="No approved takes to assemble.")
 
-    out_dir = _project_dir(project_id) / "final"
-    out_dir.mkdir(parents=True, exist_ok=True)
-    segment_dir = out_dir / "segments"
-    normalized_clips: list[Path] = []
-    for idx, (shot, clip) in enumerate(approved_clips):
-        normalized = segment_dir / f"{idx:04d}-{shot.id}.mp4"
-        _normalize_assembly_clip(clip, normalized, shot)
-        normalized_clips.append(normalized)
+    total = len(approved_clips)
+    _set_assembly_state(project_id, state="running", percent=2, step=f"Preparing {total} approved clip(s)…", video_url=None, error=None)
 
-    concat_txt = out_dir / "concat.txt"
-    concat_txt.write_text(
-        "".join(f"file '{c.as_posix()}'\n" for c in normalized_clips),
-        encoding="utf-8",
-    )
-    video_only = out_dir / "master_video_only.mp4"
-    subprocess.run(
-        ["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", str(concat_txt), "-c", "copy", str(video_only)],
-        check=True, capture_output=True,
-    )
-    master = out_dir / "master_feature.mp4"
-    if proj.album_path and Path(proj.album_path).is_file():
-        soundtrack_start = max(0.0, float(approved_clips[0][0].start_sec))
-        audio_input_args = ["-ss", f"{soundtrack_start:.3f}"] if soundtrack_start > 0 else []
+    try:
+        out_dir = _project_dir(project_id) / "final"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        segment_dir = out_dir / "segments"
+        normalized_clips: list[Path] = []
+        for idx, (shot, clip) in enumerate(approved_clips):
+            pct = 5 + int((idx / max(1, total)) * 75)
+            _set_assembly_state(project_id, state="running", percent=pct, step=f"Normalizing shot {idx + 1}/{total} ({shot.title})…")
+            normalized = segment_dir / f"{idx:04d}-{shot.id}.mp4"
+            _normalize_assembly_clip(clip, normalized, shot)
+            normalized_clips.append(normalized)
+
+        _set_assembly_state(project_id, state="running", percent=84, step="Concatenating clips…")
+        concat_txt = out_dir / "concat.txt"
+        concat_txt.write_text(
+            "".join(f"file '{c.as_posix()}'\n" for c in normalized_clips),
+            encoding="utf-8",
+        )
+        video_only = out_dir / "master_video_only.mp4"
         subprocess.run(
-            [
-                "ffmpeg", "-y",
-                "-i", str(video_only),
-                *audio_input_args,
-                "-i", str(proj.album_path),
-                "-map", "0:v:0", "-map", "1:a:0",
-                "-c:v", "copy", "-c:a", "aac", "-b:a", "256k", "-shortest",
-                str(master),
-            ],
+            ["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", str(concat_txt), "-c", "copy", str(video_only)],
             check=True, capture_output=True,
         )
-    else:
-        shutil.copy2(video_only, master)
+        master = out_dir / "master_feature.mp4"
+        if proj.album_path and Path(proj.album_path).is_file():
+            _set_assembly_state(project_id, state="running", percent=92, step="Muxing soundtrack audio…")
+            soundtrack_start = max(0.0, float(approved_clips[0][0].start_sec))
+            audio_input_args = ["-ss", f"{soundtrack_start:.3f}"] if soundtrack_start > 0 else []
+            subprocess.run(
+                [
+                    "ffmpeg", "-y",
+                    "-i", str(video_only),
+                    *audio_input_args,
+                    "-i", str(proj.album_path),
+                    "-map", "0:v:0", "-map", "1:a:0",
+                    "-c:v", "copy", "-c:a", "aac", "-b:a", "256k", "-shortest",
+                    str(master),
+                ],
+                check=True, capture_output=True,
+            )
+        else:
+            shutil.copy2(video_only, master)
 
-    proj.assembled_video_url = f"/media/projects/{project_id}/final/master_feature.mp4?v={int(time.time())}"
-    return save_project(proj)
+        proj.assembled_video_url = f"/media/projects/{project_id}/final/master_feature.mp4?v={int(time.time())}"
+        saved = save_project(proj)
+        _set_assembly_state(project_id, state="completed", percent=100, step="Feature export ready", video_url=proj.assembled_video_url, error=None)
+        return saved
+    except Exception as exc:
+        _set_assembly_state(project_id, state="failed", step=f"Export failed: {exc}", error=str(exc))
+        raise
+
+
+@app.post("/api/projects/{project_id}/assemble/start")
+async def start_assemble_feature(project_id: str):
+    """Start full feature assembly in the background so the UI can poll live progress."""
+    cur = assembly_status.get(project_id)
+    if cur and cur.get("state") == "running":
+        return cur
+    proj = load_project(project_id)
+    has_approved = any(
+        s.approved_take_id and any(t.id == s.approved_take_id and t.video_path and Path(t.video_path).is_file() for t in s.takes)
+        for s in proj.shots
+    )
+    if not has_approved:
+        raise HTTPException(status_code=400, detail="No approved takes to assemble.")
+    state = _set_assembly_state(project_id, state="running", percent=1, step="Starting export…", video_url=None, error=None)
+
+    async def _run() -> None:
+        try:
+            await asyncio.to_thread(assemble_feature, project_id)
+        except Exception:
+            pass
+
+    asyncio.create_task(_run())
+    return state
+
+
+@app.get("/api/projects/{project_id}/assemble/status")
+def get_assemble_status(project_id: str):
+    return assembly_status.get(project_id, {
+        "state": "idle",
+        "percent": 0,
+        "step": "",
+        "video_url": None,
+        "error": None,
+    })
+
+
+@app.get("/api/projects/{project_id}/assemble/download")
+def download_assembled_feature(project_id: str):
+    import re
+    proj = load_project(project_id)
+    master = _project_dir(project_id) / "final" / "master_feature.mp4"
+    if not master.is_file():
+        raise HTTPException(status_code=404, detail="No assembled feature video found yet.")
+    safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", (proj.name or project_id).strip()).strip("_") or project_id
+    return FileResponse(master, media_type="video/mp4", filename=f"{safe_name}_master.mp4")
 
 
 def _is_valid_safetensors(path: Path) -> bool:

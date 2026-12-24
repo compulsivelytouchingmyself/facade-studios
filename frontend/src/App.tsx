@@ -4,6 +4,7 @@ import {
   Clapperboard,
   CloudUpload,
   Cpu,
+  Download,
   Film,
   Image as ImageIcon,
   Layers,
@@ -21,7 +22,7 @@ import {
   Zap,
 } from 'lucide-react';
 import { api } from './api';
-import { Project, Shot, SystemStatus, YoloShotDraft } from './types';
+import { AssemblyProgress, Project, Shot, SystemStatus, YoloShotDraft } from './types';
 
 function formatTime(sec: number): string {
   const m = Math.floor(sec / 60);
@@ -59,6 +60,53 @@ function shotTotalDurationMs(shot: Shot, now = Date.now()): number {
     }
   }
   return total;
+}
+
+function TakeVideoPlayer({
+  videoUrl,
+  thumbnailUrl,
+  className,
+}: {
+  videoUrl: string;
+  thumbnailUrl?: string;
+  className: string;
+}) {
+  const [playing, setPlaying] = useState(false);
+
+  if (playing || !thumbnailUrl) {
+    return (
+      <video
+        controls
+        autoPlay={playing}
+        playsInline
+        preload={playing ? 'auto' : 'none'}
+        poster={thumbnailUrl}
+        src={videoUrl}
+        className={className}
+      />
+    );
+  }
+
+  return (
+    <button
+      type="button"
+      onClick={() => setPlaying(true)}
+      className={`group relative w-full overflow-hidden rounded bg-black ${className}`}
+      title="Click to load and play video"
+    >
+      <img
+        src={thumbnailUrl}
+        alt="Take preview thumbnail"
+        loading="lazy"
+        className="w-full h-full object-cover"
+      />
+      <span className="absolute inset-0 flex items-center justify-center bg-black/30 group-hover:bg-black/45 transition">
+        <span className="w-11 h-11 rounded-full bg-white/90 text-zinc-950 flex items-center justify-center shadow-lg">
+          <Play className="w-5 h-5 fill-current ml-0.5" />
+        </span>
+      </span>
+    </button>
+  );
 }
 
 function refinedPromptForShot(shot: Shot): string {
@@ -122,6 +170,7 @@ export default function App() {
   const [yoloAutoAssemble, setYoloAutoAssemble] = useState(true);
   const [yoloImportSummary, setYoloImportSummary] = useState('');
   const [stoppingAll, setStoppingAll] = useState(false);
+  const [assemblyProgress, setAssemblyProgress] = useState<AssemblyProgress | null>(null);
   const [runningYolo, setRunningYolo] = useState(false);
   const [clockNow, setClockNow] = useState(Date.now());
   const projectRef = useRef<Project | null>(null);
@@ -536,10 +585,32 @@ export default function App() {
     }
   };
 
+  useEffect(() => {
+    if (!project?.id || assemblyProgress?.state !== 'running') return;
+    const targetId = project.id;
+    const id = window.setInterval(async () => {
+      try {
+        const prog = await api.getAssembleStatus(targetId);
+        setAssemblyProgress(prog);
+        if (prog.state === 'completed') {
+          const p = await api.getProject(targetId);
+          setProject(p);
+        }
+      } catch {
+        // ignore transient poll errors
+      }
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [project?.id, assemblyProgress?.state]);
+
   const handleAssemble = async () => {
     if (!project) return;
-    const p = await api.assembleFeature(project.id);
-    setProject(p);
+    try {
+      const prog = await api.startAssemble(project.id);
+      setAssemblyProgress(prog);
+    } catch (e: any) {
+      setErrorMsg(`Export failed: ${e.message}`);
+    }
   };
 
   const addYoloShots = (count = 1) => {
@@ -806,9 +877,14 @@ export default function App() {
           {project && (
             <button
               onClick={handleAssemble}
-              className="px-3 py-1.5 rounded bg-indigo-600 hover:bg-indigo-500 font-medium flex items-center gap-1.5"
+              disabled={assemblyProgress?.state === 'running'}
+              className="px-3 py-1.5 rounded bg-indigo-600 hover:bg-indigo-500 disabled:opacity-60 font-medium flex items-center gap-1.5"
             >
-              <Film className="w-3.5 h-3.5" /> Assemble Feature
+              {assemblyProgress?.state === 'running' ? (
+                <><Loader2 className="w-3.5 h-3.5 animate-spin" /> Exporting {assemblyProgress.percent}%</>
+              ) : (
+                <><Film className="w-3.5 h-3.5" /> Assemble Feature</>
+              )}
             </button>
           )}
           <button
@@ -830,6 +906,52 @@ export default function App() {
         <div className="bg-rose-950/70 border-b border-rose-800 px-4 py-2 text-xs text-rose-200 flex justify-between">
           <span>{errorMsg}</span>
           <button onClick={() => setErrorMsg(null)} className="underline">Dismiss</button>
+        </div>
+      )}
+
+      {project && assemblyProgress && assemblyProgress.state !== 'idle' && (
+        <div className={`border-b px-4 py-2 text-xs flex flex-wrap items-center justify-between gap-3 ${
+          assemblyProgress.state === 'completed'
+            ? 'bg-emerald-950/60 border-emerald-700/60 text-emerald-200'
+            : assemblyProgress.state === 'failed'
+              ? 'bg-rose-950/60 border-rose-800 text-rose-200'
+              : 'bg-indigo-950/60 border-indigo-700/60 text-indigo-100'
+        }`}>
+          <div className="flex items-center gap-3 flex-1 min-w-[240px]">
+            {assemblyProgress.state === 'running' && <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />}
+            {assemblyProgress.state === 'completed' && <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />}
+            <span className="font-semibold tabular-nums">{assemblyProgress.percent}%</span>
+            <span className="truncate">{assemblyProgress.step}</span>
+            <div className="flex-1 max-w-xs h-1.5 rounded bg-black/40 overflow-hidden">
+              <div
+                className={`h-full transition-all ${assemblyProgress.state === 'completed' ? 'bg-emerald-400' : assemblyProgress.state === 'failed' ? 'bg-rose-500' : 'bg-indigo-400'}`}
+                style={{ width: `${Math.max(0, Math.min(100, assemblyProgress.percent))}%` }}
+              />
+            </div>
+          </div>
+          <div className="flex items-center gap-2">
+            {assemblyProgress.state === 'completed' && (
+              <>
+                <button
+                  onClick={() => setWorkspaceTab('outputs')}
+                  className="px-2.5 py-1 rounded bg-emerald-600/30 hover:bg-emerald-600/45 border border-emerald-500/50 text-emerald-100 font-medium"
+                >
+                  View in Outputs
+                </button>
+                <a
+                  href={api.assembleDownloadUrl(project.id)}
+                  className="px-2.5 py-1 rounded bg-sky-600 hover:bg-sky-500 text-white font-medium inline-flex items-center gap-1"
+                >
+                  <Download className="w-3.5 h-3.5" /> Download MP4
+                </a>
+              </>
+            )}
+            {assemblyProgress.state !== 'running' && (
+              <button onClick={() => setAssemblyProgress(null)} className="underline opacity-80 hover:opacity-100">
+                Dismiss
+              </button>
+            )}
+          </div>
         </div>
       )}
 
@@ -1400,7 +1522,11 @@ export default function App() {
                           </span>
                         </div>
                         {take.video_url ? (
-                          <video controls src={take.video_url} className="w-full rounded bg-black max-h-52" />
+                          <TakeVideoPlayer
+                            videoUrl={take.video_url}
+                            thumbnailUrl={take.last_frame_url}
+                            className="w-full rounded bg-black max-h-52 h-40"
+                          />
                         ) : (
                           <div className="h-36 rounded bg-zinc-950 flex items-center justify-center text-xs text-zinc-500">
                             {take.error ? `Error: ${take.error}` : take.status}
@@ -1712,13 +1838,31 @@ export default function App() {
                 </div>
                 <div className="flex items-center gap-2 text-xs">
                   <span className="rounded border border-zinc-700 bg-zinc-900 px-3 py-1.5">Queued: {status?.queue_depth || 0}</span>
-                  <button onClick={handleAssemble} className="px-3 py-1.5 rounded bg-indigo-600 hover:bg-indigo-500 font-medium flex items-center gap-1.5"><Film className="w-3.5 h-3.5" /> Assemble Approved</button>
+                  <button
+                    onClick={handleAssemble}
+                    disabled={assemblyProgress?.state === 'running'}
+                    className="px-3 py-1.5 rounded bg-indigo-600 hover:bg-indigo-500 disabled:opacity-60 font-medium flex items-center gap-1.5"
+                  >
+                    {assemblyProgress?.state === 'running' ? (
+                      <><Loader2 className="w-3.5 h-3.5 animate-spin" /> Exporting {assemblyProgress.percent}%</>
+                    ) : (
+                      <><Film className="w-3.5 h-3.5" /> Assemble Approved</>
+                    )}
+                  </button>
                 </div>
               </div>
               {project.assembled_video_url && (
-                <section className="p-4 rounded-xl bg-emerald-950/30 border border-emerald-700/50 space-y-2">
-                  <div className="text-xs font-semibold text-emerald-300">Assembled Feature Master</div>
-                  <video controls src={project.assembled_video_url} className="w-full max-h-[32rem] rounded bg-black" />
+                <section id="assembled-master" className="p-4 rounded-xl bg-emerald-950/30 border border-emerald-700/50 space-y-2">
+                  <div className="flex items-center justify-between gap-3">
+                    <div className="text-xs font-semibold text-emerald-300">Assembled Feature Master</div>
+                    <a
+                      href={api.assembleDownloadUrl(project.id)}
+                      className="px-3 py-1 rounded bg-sky-600 hover:bg-sky-500 text-white text-xs font-medium inline-flex items-center gap-1.5"
+                    >
+                      <Download className="w-3.5 h-3.5" /> Download MP4
+                    </a>
+                  </div>
+                  <video controls preload="metadata" src={project.assembled_video_url} className="w-full max-h-[32rem] rounded bg-black" />
                 </section>
               )}
               {project.shots.map((shot) => {
@@ -1749,7 +1893,11 @@ export default function App() {
                             <span className={`text-right ${take.status === 'failed' ? 'text-rose-400' : 'text-zinc-400'}`}>{take.status}</span>
                           </div>
                           {take.video_url ? (
-                            <video controls src={take.video_url} className="w-full rounded bg-black max-h-64" />
+                            <TakeVideoPlayer
+                              videoUrl={take.video_url}
+                              thumbnailUrl={take.last_frame_url}
+                              className="w-full rounded bg-black max-h-64 h-44"
+                            />
                           ) : (
                             <div className="h-40 rounded bg-zinc-900 flex items-center justify-center px-3 text-center text-xs text-zinc-500">{take.error ? `Error: ${take.error}` : take.status}</div>
                           )}
