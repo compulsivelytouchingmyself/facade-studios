@@ -177,6 +177,12 @@ export default function App() {
   const [cmStatus, setCmStatus] = useState<ColorMatchStatus | null>(null);
   const [cmSourceType, setCmSourceType] = useState<'assembled' | 'upload'>('assembled');
   const [cmUploadedName, setCmUploadedName] = useState('');
+  const [uploadProgress, setUploadProgress] = useState<{
+    label: string;
+    percent: number;
+    loadedMb: number;
+    totalMb: number;
+  } | null>(null);
   const [cmSegmentSec, setCmSegmentSec] = useState(12);
   const [cmMode, setCmMode] = useState<'hero' | 'chain'>('chain');
   const [cmHeroIndex, setCmHeroIndex] = useState(0);
@@ -283,14 +289,24 @@ export default function App() {
   };
 
   const handleUploadAlbum = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    if (!project || !e.target.files?.[0]) return;
+    const file = e.target.files?.[0];
+    if (!project || !file) return;
     try {
       setErrorMsg(null);
-      const p = await api.uploadAlbum(project.id, e.target.files[0]);
+      setUploadProgress({ label: file.name, percent: 0, loadedMb: 0, totalMb: +(file.size / 1048576).toFixed(1) });
+      const p = await api.uploadAlbum(project.id, file, (prog) => {
+        setUploadProgress({
+          label: file.name,
+          percent: prog.percent,
+          loadedMb: +(prog.loaded / 1048576).toFixed(1),
+          totalMb: +(prog.total / 1048576).toFixed(1),
+        });
+      });
       setProject(p);
     } catch (error: any) {
       setErrorMsg(`Album upload failed: ${error.message}`);
     } finally {
+      setUploadProgress(null);
       e.target.value = '';
     }
   };
@@ -450,19 +466,30 @@ export default function App() {
     const files = Array.from(e.target.files);
     let updatedProject = project;
     try {
+      setErrorMsg(null);
       for (const file of files) {
+        setUploadProgress({ label: file.name, percent: 0, loadedMb: 0, totalMb: +(file.size / 1048576).toFixed(1) });
         updatedProject = await api.uploadAsset(
           project.id,
           kind,
           assetRole || file.name,
           file,
+          (prog) => {
+            setUploadProgress({
+              label: file.name,
+              percent: prog.percent,
+              loadedMb: +(prog.loaded / 1048576).toFixed(1),
+              totalMb: +(prog.total / 1048576).toFixed(1),
+            });
+          },
         );
         setProject(updatedProject);
       }
       setAssetRole('');
     } catch (error: any) {
-      setErrorMsg(error.message);
+      setErrorMsg(`Upload failed: ${error.message}`);
     } finally {
+      setUploadProgress(null);
       e.target.value = '';
     }
   };
@@ -661,14 +688,25 @@ export default function App() {
   }, [project?.id, cmStatus?.state]);
 
   const handleUploadColorMatchVideo = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    if (!project || !e.target.files?.[0]) return;
+    const file = e.target.files?.[0];
+    if (!project || !file) return;
     try {
-      const res = await api.uploadColorMatchSource(project.id, e.target.files[0]);
+      setErrorMsg(null);
+      setUploadProgress({ label: file.name, percent: 0, loadedMb: 0, totalMb: +(file.size / 1048576).toFixed(1) });
+      const res = await api.uploadColorMatchSource(project.id, file, (prog) => {
+        setUploadProgress({
+          label: file.name,
+          percent: prog.percent,
+          loadedMb: +(prog.loaded / 1048576).toFixed(1),
+          totalMb: +(prog.total / 1048576).toFixed(1),
+        });
+      });
       setCmUploadedName(res.filename);
       setCmSourceType('upload');
     } catch (err: any) {
       setErrorMsg(`Video upload failed: ${err.message}`);
     } finally {
+      setUploadProgress(null);
       e.target.value = '';
     }
   };
@@ -1702,15 +1740,15 @@ export default function App() {
               <div className="grid grid-cols-3 gap-1.5">
                 <label className="cursor-pointer text-[11px] text-center py-1.5 rounded bg-zinc-800 hover:bg-zinc-700">
                   + Picture
-                  <input type="file" accept="image/*" multiple className="hidden" onChange={(e) => handleUploadAsset('picture', e)} />
+                  <input type="file" accept="image/*,.png,.jpg,.jpeg,.webp,.gif,.heic,.heif" multiple className="sr-only" onChange={(e) => handleUploadAsset('picture', e)} />
                 </label>
                 <label className="cursor-pointer text-[11px] text-center py-1.5 rounded bg-zinc-800 hover:bg-zinc-700">
                   + Video
-                  <input type="file" accept="video/*" className="hidden" onChange={(e) => handleUploadAsset('video', e)} />
+                  <input type="file" accept="video/*,.mp4,.mov,.m4v,.webm,.mkv" className="sr-only" onChange={(e) => handleUploadAsset('video', e)} />
                 </label>
                 <label className="cursor-pointer text-[11px] text-center py-1.5 rounded bg-zinc-800 hover:bg-zinc-700">
                   + Audio
-                  <input type="file" accept="audio/*" className="hidden" onChange={(e) => handleUploadAsset('audio', e)} />
+                  <input type="file" accept="audio/*,.mp3,.wav,.flac,.m4a,.aac,.ogg,.opus" className="sr-only" onChange={(e) => handleUploadAsset('audio', e)} />
                 </label>
               </div>
               <div className="flex items-center justify-between text-[11px] text-zinc-500">
@@ -1962,7 +2000,7 @@ export default function App() {
                   </div>
                   <label className="cursor-pointer px-4 py-2 rounded bg-sky-600 hover:bg-sky-500 text-sm font-medium flex items-center gap-2">
                     <Upload className="w-4 h-4" /> {project.album_url ? 'Replace Soundtrack' : 'Upload Soundtrack'}
-                    <input type="file" accept="audio/*" className="hidden" onChange={handleUploadAlbum} />
+                    <input type="file" accept="audio/*,.mp3,.wav,.flac,.m4a,.aac,.ogg,.opus" className="sr-only" onChange={handleUploadAlbum} />
                   </label>
                 </div>
                 {project.album_url && <audio controls src={project.album_url} className="w-full" />}
@@ -2217,7 +2255,7 @@ export default function App() {
                       <label className="block cursor-pointer text-center py-2 px-3 rounded border border-dashed border-zinc-700 hover:border-sky-500 text-zinc-300">
                         <Upload className="w-3.5 h-3.5 inline mr-1.5" />
                         {cmUploadedName || 'Select MP4 to Color-Match'}
-                        <input type="file" accept="video/*" className="hidden" onChange={handleUploadColorMatchVideo} />
+                        <input type="file" accept="video/*,.mp4,.mov,.m4v,.webm,.mkv" className="sr-only" onChange={handleUploadColorMatchVideo} />
                       </label>
                     )}
                   </div>
@@ -2444,6 +2482,25 @@ export default function App() {
           </main>
         )}
         </>
+      )}
+
+      {/* Global Upload Progress Bar (mobile-friendly) */}
+      {uploadProgress && (
+        <div className="fixed bottom-3 left-3 z-50 w-72 max-w-[calc(100vw-1.5rem)] rounded-lg bg-zinc-900/95 border border-sky-500/50 shadow-xl backdrop-blur p-2.5 text-[11px] space-y-1.5">
+          <div className="flex items-center justify-between gap-2">
+            <span className="font-medium text-sky-200 truncate">Uploading {uploadProgress.label}</span>
+            <span className="font-mono text-sky-300 shrink-0">{uploadProgress.percent}%</span>
+          </div>
+          <div className="w-full h-1.5 rounded bg-zinc-800 overflow-hidden">
+            <div
+              className="h-full bg-sky-400 transition-all"
+              style={{ width: `${uploadProgress.percent}%` }}
+            />
+          </div>
+          <div className="text-[10px] text-zinc-400 font-mono">
+            {uploadProgress.loadedMb} / {uploadProgress.totalMb} MB
+          </div>
+        </div>
       )}
 
       {/* Corner GPU Monitor (supports single and multi-GPU hosts) */}

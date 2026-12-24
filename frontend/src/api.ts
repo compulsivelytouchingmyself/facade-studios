@@ -1,5 +1,109 @@
 import { AssemblyProgress, ColorMatchStatus, Project, Shot, ShotSections, SystemStatus } from './types';
 
+export interface UploadProgress {
+  loaded: number;
+  total: number;
+  percent: number;
+  chunk: number;
+  totalChunks: number;
+}
+
+const UPLOAD_CHUNK_BYTES = 4 * 1024 * 1024; // 4 MB keeps mobile/proxy requests under typical limits
+
+function makeUploadId(): string {
+  const rand = Math.random().toString(36).slice(2, 12);
+  return `upl_${Date.now().toString(36)}_${rand}`;
+}
+
+function sendChunkXhr(
+  fd: FormData,
+  onLoaded: (loaded: number) => void,
+): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', '/api/uploads/chunk');
+    xhr.timeout = 120000;
+    xhr.upload.onprogress = (ev) => {
+      if (ev.lengthComputable) onLoaded(ev.loaded);
+    };
+    xhr.onload = () => {
+      if (xhr.status >= 200 && xhr.status < 300) {
+        resolve();
+      } else {
+        reject(new Error(`${xhr.status}: ${xhr.responseText || xhr.statusText}`));
+      }
+    };
+    xhr.onerror = () => reject(new Error('Network connection dropped during upload chunk'));
+    xhr.ontimeout = () => reject(new Error('Upload chunk timed out'));
+    xhr.send(fd);
+  });
+}
+
+async function chunkedUpload<T>(
+  file: File,
+  meta: {
+    target: 'album' | 'asset' | 'color_match';
+    project_id: string;
+    kind?: 'picture' | 'audio' | 'video';
+    role?: string;
+  },
+  onProgress?: (p: UploadProgress) => void,
+): Promise<T> {
+  const totalBytes = file.size;
+  const totalChunks = Math.max(1, Math.ceil(totalBytes / UPLOAD_CHUNK_BYTES));
+  const uploadId = makeUploadId();
+
+  let uploadedBefore = 0;
+  for (let i = 0; i < totalChunks; i += 1) {
+    const start = i * UPLOAD_CHUNK_BYTES;
+    const end = Math.min(totalBytes, start + UPLOAD_CHUNK_BYTES);
+    const slice = file.slice(start, end);
+    const chunkSize = end - start;
+
+    let lastErr: unknown = null;
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      try {
+        const fd = new FormData();
+        fd.append('upload_id', uploadId);
+        fd.append('chunk_index', String(i));
+        fd.append('total_chunks', String(totalChunks));
+        fd.append('chunk', slice, `part_${i}`);
+        await sendChunkXhr(fd, (loadedInChunk) => {
+          const loaded = Math.min(totalBytes, uploadedBefore + loadedInChunk);
+          const percent = totalBytes > 0 ? Math.min(99, Math.round((loaded / totalBytes) * 100)) : 99;
+          onProgress?.({ loaded, total: totalBytes, percent, chunk: i + 1, totalChunks });
+        });
+        lastErr = null;
+        break;
+      } catch (err) {
+        lastErr = err;
+        if (attempt < 2) {
+          await new Promise((r) => setTimeout(r, 500 * (attempt + 1) * (attempt + 1)));
+        }
+      }
+    }
+    if (lastErr) {
+      throw lastErr instanceof Error ? lastErr : new Error(String(lastErr));
+    }
+    uploadedBefore += chunkSize;
+    const percent = totalBytes > 0 ? Math.min(99, Math.round((uploadedBefore / totalBytes) * 100)) : 99;
+    onProgress?.({ loaded: uploadedBefore, total: totalBytes, percent, chunk: i + 1, totalChunks });
+  }
+
+  const result = await jsonFetch<T>('/api/uploads/complete', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      upload_id: uploadId,
+      total_chunks: totalChunks,
+      filename: file.name,
+      ...meta,
+    }),
+  });
+  onProgress?.({ loaded: totalBytes, total: totalBytes, percent: 100, chunk: totalChunks, totalChunks });
+  return result;
+}
+
 async function jsonFetch<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, init);
   if (!res.ok) {
@@ -40,11 +144,8 @@ export const api = {
   shotAudioPreviewUrl: (projectId: string, shotId: string) =>
     `/api/projects/${projectId}/shots/${shotId}/audio-preview`,
 
-  uploadAlbum: async (projectId: string, file: File) => {
-    const fd = new FormData();
-    fd.append('file', file);
-    return jsonFetch<Project>(`/api/projects/${projectId}/album`, { method: 'POST', body: fd });
-  },
+  uploadAlbum: async (projectId: string, file: File, onProgress?: (p: UploadProgress) => void) =>
+    chunkedUpload<Project>(file, { target: 'album', project_id: projectId }, onProgress),
 
   autoSliceAlbum: (projectId: string, shotDurationSec: number, maxShots?: number) =>
     jsonFetch<Project>(`/api/projects/${projectId}/auto-slice`, {
@@ -53,13 +154,14 @@ export const api = {
       body: JSON.stringify({ shot_duration_sec: shotDurationSec, max_shots: maxShots ?? null }),
     }),
 
-  uploadAsset: async (projectId: string, kind: 'picture' | 'audio' | 'video', role: string, file: File) => {
-    const fd = new FormData();
-    fd.append('kind', kind);
-    fd.append('role', role);
-    fd.append('file', file);
-    return jsonFetch<Project>(`/api/projects/${projectId}/assets/upload`, { method: 'POST', body: fd });
-  },
+  uploadAsset: async (
+    projectId: string,
+    kind: 'picture' | 'audio' | 'video',
+    role: string,
+    file: File,
+    onProgress?: (p: UploadProgress) => void,
+  ) =>
+    chunkedUpload<Project>(file, { target: 'asset', project_id: projectId, kind, role }, onProgress),
 
   createShot: (
     projectId: string,
@@ -208,14 +310,16 @@ export const api = {
   getColorMatchStatus: (projectId: string) =>
     jsonFetch<ColorMatchStatus>(`/api/projects/${projectId}/color-match/status`),
 
-  uploadColorMatchSource: async (projectId: string, file: File) => {
-    const fd = new FormData();
-    fd.append('file', file);
-    return jsonFetch<{ status: string; filename: string; path: string }>(
-      `/api/projects/${projectId}/color-match/upload`,
-      { method: 'POST', body: fd },
-    );
-  },
+  uploadColorMatchSource: async (
+    projectId: string,
+    file: File,
+    onProgress?: (p: UploadProgress) => void,
+  ) =>
+    chunkedUpload<{ status: string; filename: string; path: string }>(
+      file,
+      { target: 'color_match', project_id: projectId },
+      onProgress,
+    ),
 
   colorMatchDownloadUrl: (projectId: string) =>
     `/api/projects/${projectId}/color-match/download`,

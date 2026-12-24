@@ -6,6 +6,7 @@ import asyncio
 import json
 import os
 import random
+import re
 import shutil
 import subprocess
 import tempfile
@@ -75,6 +76,7 @@ from prompt_rewriter import compile_sections_to_prompt, enforce_exclusive_audio,
 DATA_ROOT = Path(os.environ.get("H3_DATA_ROOT", "/workspace/h3.user.data")).expanduser()
 PROJECTS_DIR = DATA_ROOT / "projects"
 OUTPUTS_DIR = DATA_ROOT / "outputs"
+TMP_UPLOADS_DIR = DATA_ROOT / "_tmp_uploads"
 FRONTEND_DIST = Path(__file__).resolve().parent.parent / "frontend" / "dist"
 LORAS_ROOT = Path(os.environ.get("H3_LORA_DIR", str(DATA_ROOT / "lora"))).expanduser()
 LORA_CATALOG_PATH = LORAS_ROOT / "LORA_CATALOG.md"
@@ -886,22 +888,188 @@ async def sync_project_hf(project_id: str):
         raise HTTPException(status_code=400, detail=str(exc))
 
 
-@app.post("/api/projects/{project_id}/album", response_model=Project)
-async def upload_album(project_id: str, file: UploadFile = File(...)):
+_SAFE_UPLOAD_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,80}$")
+
+
+def _safe_upload_filename(raw_name: str | None, fallback: str) -> str:
+    """Sanitize mobile/desktop filenames so URLs and filesystems never break on `#`, `?`, `%`, or spaces."""
+    base = Path(raw_name or fallback).name
+    stem = Path(base).stem
+    ext = Path(base).suffix
+    clean_stem = re.sub(r"[^A-Za-z0-9._-]+", "_", stem).strip("._-") or Path(fallback).stem
+    clean_ext = re.sub(r"[^A-Za-z0-9.]+", "", ext)[:12]
+    if clean_ext and not clean_ext.startswith("."):
+        clean_ext = f".{clean_ext}"
+    if not clean_ext:
+        clean_ext = Path(fallback).suffix
+    return f"{clean_stem[:100]}{clean_ext}"
+
+
+def _maybe_convert_heic_to_jpeg(path: Path) -> Path:
+    """Convert iPhone HEIC/HEIF images to JPEG when FFmpeg can decode them."""
+    if path.suffix.lower() not in {".heic", ".heif"}:
+        return path
+    dst = path.with_suffix(".jpg")
+    try:
+        subprocess.run(
+            ["ffmpeg", "-y", "-i", str(path), "-frames:v", "1", "-q:v", "2", str(dst)],
+            check=True,
+            capture_output=True,
+            timeout=30,
+        )
+        if dst.is_file() and dst.stat().st_size > 0:
+            path.unlink(missing_ok=True)
+            return dst
+    except Exception:
+        pass
+    return path
+
+
+def _finalize_album_upload(project_id: str, dst: Path, fname: str) -> Project:
     proj = load_project(project_id)
-    assets_dir = _project_dir(project_id) / "album"
-    assets_dir.mkdir(parents=True, exist_ok=True)
-    fname = Path(file.filename or "album.mp3").name
-    dst = assets_dir / fname
-    with dst.open("wb") as handle:
-        while chunk := await file.read(1024 * 1024):
-            handle.write(chunk)
     dur = _probe_audio_duration(dst)
     proj.album_filename = fname
     proj.album_path = str(dst)
     proj.album_url = f"/media/projects/{project_id}/album/{fname}"
     proj.album_duration_sec = dur
     return save_project(proj)
+
+
+def _finalize_asset_upload(project_id: str, kind: str, role: str, dst: Path, orig: str, aid: str) -> Project:
+    proj = load_project(project_id)
+    if kind == "picture":
+        converted = _maybe_convert_heic_to_jpeg(dst)
+        if converted != dst:
+            dst = converted
+            orig = f"{Path(orig).stem}.jpg"
+    width = height = None
+    dur = None
+    if kind == "picture":
+        try:
+            with Image.open(dst) as im:
+                width, height = im.size
+        except Exception:
+            pass
+    elif kind in {"audio", "video"}:
+        try:
+            dur = _probe_audio_duration(dst)
+        except Exception:
+            pass
+
+    proj.assets.append(AssetItem(
+        id=aid,
+        kind=kind,  # type: ignore[arg-type]
+        name=orig,
+        filename=dst.name,
+        path=str(dst),
+        role=role,
+        width=width,
+        height=height,
+        duration_sec=dur,
+    ))
+    return save_project(proj)
+
+
+@app.post("/api/uploads/chunk")
+async def upload_chunk(
+    upload_id: str = Form(...),
+    chunk_index: int = Form(...),
+    total_chunks: int = Form(...),
+    chunk: UploadFile = File(...),
+):
+    """Receive one slice of a resumable/mobile-friendly chunked upload."""
+    if not _SAFE_UPLOAD_ID_RE.match(upload_id):
+        raise HTTPException(status_code=400, detail="Invalid upload_id")
+    if chunk_index < 0 or total_chunks < 1 or chunk_index >= total_chunks:
+        raise HTTPException(status_code=400, detail="Invalid chunk bounds")
+    chunk_dir = TMP_UPLOADS_DIR / upload_id
+    chunk_dir.mkdir(parents=True, exist_ok=True)
+    part_path = chunk_dir / f"part_{chunk_index:06d}"
+    with part_path.open("wb") as handle:
+        while data := await chunk.read(1024 * 1024):
+            handle.write(data)
+    return {"status": "ok", "upload_id": upload_id, "chunk_index": chunk_index, "total_chunks": total_chunks}
+
+
+@app.post("/api/uploads/complete")
+def complete_chunked_upload(payload: dict):
+    """Assemble uploaded chunks and attach the resulting file to the project."""
+    upload_id = str(payload.get("upload_id") or "")
+    if not _SAFE_UPLOAD_ID_RE.match(upload_id):
+        raise HTTPException(status_code=400, detail="Invalid upload_id")
+    try:
+        total_chunks = int(payload.get("total_chunks") or 0)
+    except Exception:
+        total_chunks = 0
+    if total_chunks < 1:
+        raise HTTPException(status_code=400, detail="total_chunks must be >= 1")
+
+    project_id = str(payload.get("project_id") or "")
+    target = str(payload.get("target") or "")
+    if not project_id:
+        raise HTTPException(status_code=400, detail="project_id is required")
+    if target not in {"album", "asset", "color_match"}:
+        raise HTTPException(status_code=400, detail="target must be album, asset, or color_match")
+
+    load_project(project_id)
+    chunk_dir = TMP_UPLOADS_DIR / upload_id
+    if not chunk_dir.is_dir():
+        raise HTTPException(status_code=404, detail="Upload session not found or expired")
+
+    parts = [chunk_dir / f"part_{i:06d}" for i in range(total_chunks)]
+    missing = [i for i, p in enumerate(parts) if not p.is_file()]
+    if missing:
+        raise HTTPException(status_code=400, detail=f"Missing upload chunk(s): {missing[:5]}")
+
+    raw_name = str(payload.get("filename") or "")
+    kind = str(payload.get("kind") or "")
+    role = str(payload.get("role") or "")
+
+    aid = f"asset-{uuid.uuid4().hex[:8]}"
+    if target == "album":
+        fname = _safe_upload_filename(raw_name, "album.mp3")
+        dst_dir = _project_dir(project_id) / "album"
+        dst_dir.mkdir(parents=True, exist_ok=True)
+        dst = dst_dir / fname
+    elif target == "asset":
+        if kind not in {"picture", "audio", "video"}:
+            raise HTTPException(status_code=400, detail="kind must be picture, audio, or video")
+        fallback_ext = {"picture": ".jpg", "audio": ".mp3", "video": ".mp4"}[kind]
+        fname = _safe_upload_filename(raw_name, f"asset_{uuid.uuid4().hex[:6]}{fallback_ext}")
+        dst_dir = _project_dir(project_id) / "assets"
+        dst_dir.mkdir(parents=True, exist_ok=True)
+        dst = dst_dir / f"{aid}_{fname}"
+    else:
+        fname = _safe_upload_filename(raw_name, "source.mp4")
+        dst_dir = _project_dir(project_id) / "color_match"
+        dst_dir.mkdir(parents=True, exist_ok=True)
+        dst = dst_dir / "uploaded_source.mp4"
+
+    with dst.open("wb") as out_handle:
+        for p in parts:
+            with p.open("rb") as in_handle:
+                shutil.copyfileobj(in_handle, out_handle, length=1024 * 1024)
+
+    shutil.rmtree(chunk_dir, ignore_errors=True)
+
+    if target == "album":
+        return _finalize_album_upload(project_id, dst, fname)
+    if target == "asset":
+        return _finalize_asset_upload(project_id, kind, role, dst, fname, aid)
+    return {"status": "ok", "filename": fname, "path": str(dst)}
+
+
+@app.post("/api/projects/{project_id}/album", response_model=Project)
+async def upload_album(project_id: str, file: UploadFile = File(...)):
+    load_project(project_id)
+    assets_dir = _project_dir(project_id) / "album"
+    assets_dir.mkdir(parents=True, exist_ok=True)
+    fname = _safe_upload_filename(file.filename, "album.mp3")
+    dst = assets_dir / fname
+    with dst.open("wb") as handle:
+        while chunk := await file.read(1024 * 1024):
+            handle.write(chunk)
+    return _finalize_album_upload(project_id, dst, fname)
 
 
 @app.get("/api/projects/{project_id}/shots/{shot_id}/audio-preview")
@@ -971,44 +1139,19 @@ async def upload_asset(
     role: str = Form(""),
     file: UploadFile = File(...),
 ):
-    proj = load_project(project_id)
+    load_project(project_id)
     if kind not in {"picture", "audio", "video"}:
         raise HTTPException(status_code=400, detail="kind must be picture, audio, or video")
     assets_dir = _project_dir(project_id) / "assets"
     assets_dir.mkdir(parents=True, exist_ok=True)
-    orig = Path(file.filename or f"asset_{uuid.uuid4().hex[:6]}").name
+    fallback_ext = {"picture": ".jpg", "audio": ".mp3", "video": ".mp4"}[kind]
+    orig = _safe_upload_filename(file.filename, f"asset_{uuid.uuid4().hex[:6]}{fallback_ext}")
     aid = f"asset-{uuid.uuid4().hex[:8]}"
     dst = assets_dir / f"{aid}_{orig}"
     with dst.open("wb") as handle:
         while chunk := await file.read(1024 * 1024):
             handle.write(chunk)
-
-    width = height = None
-    dur = None
-    if kind == "picture":
-        try:
-            with Image.open(dst) as im:
-                width, height = im.size
-        except Exception:
-            pass
-    elif kind in {"audio", "video"}:
-        try:
-            dur = _probe_audio_duration(dst)
-        except Exception:
-            pass
-
-    proj.assets.append(AssetItem(
-        id=aid,
-        kind=kind,  # type: ignore[arg-type]
-        name=orig,
-        filename=dst.name,
-        path=str(dst),
-        role=role,
-        width=width,
-        height=height,
-        duration_sec=dur,
-    ))
-    return save_project(proj)
+    return _finalize_asset_upload(project_id, kind, role, dst, orig, aid)
 
 
 @app.post("/api/projects/{project_id}/shots", response_model=Project)
@@ -1736,7 +1879,7 @@ async def upload_color_match_source(project_id: str, file: UploadFile = File(...
     load_project(project_id)
     cm_dir = _project_dir(project_id) / "color_match"
     cm_dir.mkdir(parents=True, exist_ok=True)
-    fname = Path(file.filename or "source.mp4").name
+    fname = _safe_upload_filename(file.filename, "source.mp4")
     dst = cm_dir / "uploaded_source.mp4"
     with dst.open("wb") as handle:
         while chunk := await file.read(1024 * 1024):
