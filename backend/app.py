@@ -1297,7 +1297,7 @@ def _normalize_assembly_clip(
 ) -> None:
     """Remove a continuation prefix and produce exactly one shot's timeline frames."""
     total_frames = _probe_video_frame_count(src)
-    overlap = max(0, int(shot.overlap_frames)) if shot.mode == "continue" else 0
+    overlap = max(0, int(shot.overlap_frames) + int(shot.seam_trim_frames)) if shot.mode == "continue" else 0
     start_frame = min(overlap, max(0, total_frames - 1))
     available_frames = max(1, total_frames - start_frame)
     content_frames = max(1, round(float(shot.duration_sec) * fps))
@@ -1357,6 +1357,86 @@ def _set_assembly_state(project_id: str, **fields) -> dict:
     updated = {**current, **fields}
     assembly_status[project_id] = updated
     return updated
+
+
+@app.post("/api/projects/{project_id}/shots/{shot_id}/seam-preview")
+def preview_shot_seam(project_id: str, shot_id: str, payload: dict):
+    """Render a fast ~3s preview of the transition from the previous approved shot into this shot."""
+    proj = load_project(project_id)
+    ordered = sorted(proj.shots, key=lambda x: x.index)
+    pos = next((i for i, s in enumerate(ordered) if s.id == shot_id), -1)
+    if pos <= 0:
+        raise HTTPException(status_code=400, detail="Seam preview requires a previous shot before this one.")
+    prev_shot = ordered[pos - 1]
+    shot = ordered[pos]
+
+    trim_val = max(-60, min(60, int(payload.get("seam_trim_frames", shot.seam_trim_frames))))
+    shot.seam_trim_frames = trim_val
+    save_project(proj)
+
+    prev_take = next((t for t in prev_shot.takes if t.id == prev_shot.approved_take_id), None)
+    cur_take = next((t for t in shot.takes if t.id == shot.approved_take_id), None)
+    if not prev_take or not prev_take.video_path or not Path(prev_take.video_path).is_file():
+        raise HTTPException(status_code=400, detail="Approve a take on the previous shot first.")
+    if not cur_take or not cur_take.video_path or not Path(cur_take.video_path).is_file():
+        raise HTTPException(status_code=400, detail="Approve a take on this shot first.")
+
+    fps = 24
+    window_frames = 36  # 1.5s on each side of the cut
+    prev_src = Path(prev_take.video_path)
+    cur_src = Path(cur_take.video_path)
+    prev_total = _probe_video_frame_count(prev_src)
+    cur_total = _probe_video_frame_count(cur_src)
+
+    prev_overlap = max(0, int(prev_shot.overlap_frames) + int(prev_shot.seam_trim_frames)) if prev_shot.mode == "continue" else 0
+    prev_end = min(prev_total, prev_overlap + max(1, round(float(prev_shot.duration_sec) * fps)))
+    prev_start = max(prev_overlap, prev_end - window_frames)
+
+    effective_overlap = max(0, int(shot.overlap_frames) + trim_val) if shot.mode == "continue" else 0
+    cur_start = min(effective_overlap, max(0, cur_total - 1))
+    cur_end = min(cur_total, cur_start + window_frames)
+
+    seam_dir = _project_dir(project_id) / "shots" / shot.id
+    seam_dir.mkdir(parents=True, exist_ok=True)
+    p1 = seam_dir / "_seam_prev.mp4"
+    p2 = seam_dir / "_seam_cur.mp4"
+    out_mp4 = seam_dir / "seam_preview.mp4"
+
+    def _cut_piece(src: Path, dst: Path, f_start: int, f_end: int) -> None:
+        vf = f"trim=start_frame={f_start}:end_frame={f_end},setpts=PTS-STARTPTS,fps={fps}"
+        t_start = f_start / float(fps)
+        t_end = f_end / float(fps)
+        dur = max(0.05, t_end - t_start)
+        cmd = ["ffmpeg", "-y", "-i", str(src)]
+        if _has_audio_stream(src):
+            af = f"atrim=start={t_start:.6f}:end={t_end:.6f},asetpts=PTS-STARTPTS,aresample=48000"
+            cmd.extend(["-vf", vf, "-af", af, "-map", "0:v:0", "-map", "0:a:0", "-c:a", "aac", "-b:a", "192k", "-ac", "2", "-ar", "48000", "-t", f"{dur:.6f}"])
+        else:
+            cmd.extend(["-f", "lavfi", "-t", f"{dur:.6f}", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000", "-vf", vf, "-map", "0:v:0", "-map", "1:a:0", "-c:a", "aac", "-b:a", "192k", "-ac", "2", "-ar", "48000", "-shortest"])
+        cmd.extend(["-c:v", "libx264", "-preset", "ultrafast", "-crf", "18", "-pix_fmt", "yuv420p", "-r", str(fps), str(dst)])
+        subprocess.run(cmd, check=True, capture_output=True)
+
+    _cut_piece(prev_src, p1, prev_start, prev_end)
+    _cut_piece(cur_src, p2, cur_start, cur_end)
+    subprocess.run(
+        [
+            "ffmpeg", "-y", "-i", str(p1), "-i", str(p2),
+            "-filter_complex", "[0:v:0][1:v:0]concat=n=2:v=1:a=0[vout];[0:a:0][1:a:0]concat=n=2:v=0:a=1[aout]",
+            "-map", "[vout]", "-map", "[aout]",
+            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "18", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
+            str(out_mp4),
+        ],
+        check=True,
+        capture_output=True,
+    )
+    p1.unlink(missing_ok=True)
+    p2.unlink(missing_ok=True)
+    return {
+        "preview_url": f"/media/projects/{project_id}/shots/{shot.id}/seam_preview.mp4?v={int(time.time() * 1000)}",
+        "seam_trim_frames": trim_val,
+        "effective_overlap": effective_overlap,
+    }
 
 
 @app.post("/api/projects/{project_id}/assemble", response_model=Project)

@@ -146,6 +146,16 @@ export const api = {
       body: JSON.stringify({ take_id: takeId }),
     }),
 
+  previewSeam: (projectId: string, shotId: string, seamTrimFrames: number) =>
+    jsonFetch<{ preview_url: string; seam_trim_frames: number; effective_overlap: number }>(
+      `/api/projects/${projectId}/shots/${shotId}/seam-preview`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ seam_trim_frames: seamTrimFrames }),
+      },
+    ),
+
   stopAll: () =>
     jsonFetch<{ status: string; cancelled_takes: number; drained_jobs: number; projects_updated: number }>('/api/render/stop-all', {
       method: 'POST',

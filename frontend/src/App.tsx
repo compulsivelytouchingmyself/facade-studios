@@ -181,6 +181,8 @@ export default function App() {
   const [cmMode, setCmMode] = useState<'hero' | 'chain'>('chain');
   const [cmHeroIndex, setCmHeroIndex] = useState(0);
   const [cmStrength, setCmStrength] = useState(0.85);
+  const [seamPreviews, setSeamPreviews] = useState<Record<string, string>>({});
+  const [seamBusyId, setSeamBusyId] = useState<string | null>(null);
   const [runningYolo, setRunningYolo] = useState(false);
   const [clockNow, setClockNow] = useState(Date.now());
   const projectRef = useRef<Project | null>(null);
@@ -684,6 +686,28 @@ export default function App() {
       setCmStatus(st);
     } catch (err: any) {
       setErrorMsg(`Color match failed: ${err.message}`);
+    }
+  };
+
+  const handlePreviewSeam = async (shot: Shot, nextTrim: number) => {
+    if (!project) return;
+    const clamped = Math.max(-60, Math.min(60, nextTrim));
+    setSeamBusyId(shot.id);
+    setProject((prev) =>
+      prev
+        ? {
+            ...prev,
+            shots: prev.shots.map((s) => (s.id === shot.id ? { ...s, seam_trim_frames: clamped } : s)),
+          }
+        : prev,
+    );
+    try {
+      const res = await api.previewSeam(project.id, shot.id, clamped);
+      setSeamPreviews((prev) => ({ ...prev, [shot.id]: res.preview_url }));
+    } catch (e: any) {
+      setErrorMsg(`Seam preview failed: ${e.message}`);
+    } finally {
+      setSeamBusyId(null);
     }
   };
 
@@ -1999,8 +2023,11 @@ export default function App() {
                   <video controls preload="metadata" src={project.assembled_video_url} className="w-full max-h-[32rem] rounded bg-black" />
                 </section>
               )}
-              {project.shots.map((shot) => {
+              {project.shots.map((shot, shotIdx) => {
                 const totalMs = shotTotalDurationMs(shot, clockNow);
+                const trim = shot.seam_trim_frames || 0;
+                const effectiveOverlap = Math.max(0, shot.overlap_frames + trim);
+                const canTuneSeam = shotIdx > 0 && shot.mode === 'continue' && Boolean(shot.approved_take_id);
                 return (
                 <section key={shot.id} className="rounded-xl border border-zinc-800 bg-zinc-900/50 p-4 space-y-3">
                   <div className="flex items-center justify-between gap-3">
@@ -2013,6 +2040,69 @@ export default function App() {
                     </div>
                     <button onClick={() => { setActiveShotId(shot.id); setWorkspaceTab('shots'); }} className="px-2.5 py-1 rounded bg-zinc-800 hover:bg-zinc-700 text-xs">Edit Shot</button>
                   </div>
+                  {canTuneSeam && (
+                    <div className="rounded-lg border border-amber-500/25 bg-amber-950/15 p-2.5 space-y-2 text-xs">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="text-amber-200 font-medium">
+                          Seam Overlap: <span className="font-mono">{effectiveOverlap}f</span>
+                          <span className="text-zinc-400 font-normal ml-1.5">
+                            (base {shot.overlap_frames}f {trim >= 0 ? `+${trim}` : trim}f)
+                          </span>
+                        </span>
+                        <div className="flex items-center gap-1">
+                          {[-6, -1].map((delta) => (
+                            <button
+                              key={delta}
+                              type="button"
+                              disabled={seamBusyId === shot.id}
+                              onClick={() => handlePreviewSeam(shot, trim + delta)}
+                              className="px-2 py-0.5 rounded bg-zinc-800 hover:bg-zinc-700 disabled:opacity-50 font-mono"
+                            >
+                              {delta}f
+                            </button>
+                          ))}
+                          <button
+                            type="button"
+                            disabled={seamBusyId === shot.id || trim === 0}
+                            onClick={() => handlePreviewSeam(shot, 0)}
+                            className="px-2 py-0.5 rounded bg-zinc-800 hover:bg-zinc-700 disabled:opacity-40"
+                          >
+                            Reset
+                          </button>
+                          {[1, 6].map((delta) => (
+                            <button
+                              key={delta}
+                              type="button"
+                              disabled={seamBusyId === shot.id}
+                              onClick={() => handlePreviewSeam(shot, trim + delta)}
+                              className="px-2 py-0.5 rounded bg-zinc-800 hover:bg-zinc-700 disabled:opacity-50 font-mono"
+                            >
+                              +{delta}f
+                            </button>
+                          ))}
+                          <button
+                            type="button"
+                            disabled={seamBusyId === shot.id}
+                            onClick={() => handlePreviewSeam(shot, trim)}
+                            className="ml-1 px-2.5 py-0.5 rounded bg-amber-500/25 hover:bg-amber-500/40 border border-amber-400/50 text-amber-100 font-medium inline-flex items-center gap-1"
+                          >
+                            {seamBusyId === shot.id ? <><Loader2 className="w-3 h-3 animate-spin" /> Building…</> : <><Play className="w-3 h-3" /> Preview Seam</>}
+                          </button>
+                        </div>
+                      </div>
+                      {seamPreviews[shot.id] && (
+                        <video
+                          key={seamPreviews[shot.id]}
+                          controls
+                          loop
+                          autoPlay
+                          playsInline
+                          src={seamPreviews[shot.id]}
+                          className="w-full max-w-lg max-h-56 rounded bg-black border border-amber-500/30"
+                        />
+                      )}
+                    </div>
+                  )}
                   {shot.takes.length === 0 ? (
                     <div className="rounded border border-dashed border-zinc-700 p-5 text-center text-xs text-zinc-500">No takes have been submitted for this shot.</div>
                   ) : (
