@@ -1274,7 +1274,27 @@ def _probe_video_frame_count(path: Path) -> int:
     raise RuntimeError(f"Could not count video frames in {path}")
 
 
-def _normalize_assembly_clip(src: Path, dst: Path, shot: Shot, fps: int = 24) -> None:
+def _has_audio_stream(path: Path) -> bool:
+    try:
+        out = subprocess.check_output(
+            [
+                "ffprobe", "-v", "error", "-select_streams", "a:0",
+                "-show_entries", "stream=codec_type", "-of", "csv=p=0", str(path),
+            ],
+            text=True,
+        ).strip()
+        return bool(out)
+    except Exception:
+        return False
+
+
+def _normalize_assembly_clip(
+    src: Path,
+    dst: Path,
+    shot: Shot,
+    fps: int = 24,
+    keep_audio: bool = False,
+) -> None:
     """Remove a continuation prefix and produce exactly one shot's timeline frames."""
     total_frames = _probe_video_frame_count(src)
     overlap = max(0, int(shot.overlap_frames)) if shot.mode == "continue" else 0
@@ -1292,18 +1312,38 @@ def _normalize_assembly_clip(src: Path, dst: Path, shot: Shot, fps: int = 24) ->
         f"setpts={timeline_scale:.12f}*(PTS-STARTPTS),fps={fps}"
     )
     dst.parent.mkdir(parents=True, exist_ok=True)
-    subprocess.run(
-        [
-            "ffmpeg", "-y", "-i", str(src),
-            "-an", "-vf", video_filter,
-            "-frames:v", str(content_frames),
-            "-c:v", "libx264", "-preset", "fast", "-crf", "12",
-            "-pix_fmt", "yuv420p", "-r", str(fps),
-            str(dst),
-        ],
-        check=True,
-        capture_output=True,
-    )
+    cmd = ["ffmpeg", "-y", "-i", str(src)]
+    if keep_audio:
+        start_sec = start_frame / float(fps)
+        end_sec = end_frame / float(fps)
+        target_sec = content_frames / float(fps)
+        if _has_audio_stream(src):
+            audio_filter = f"atrim=start={start_sec:.6f}:end={end_sec:.6f},asetpts=PTS-STARTPTS,aresample=48000"
+            cmd.extend([
+                "-vf", video_filter,
+                "-af", audio_filter,
+                "-map", "0:v:0", "-map", "0:a:0",
+                "-c:a", "aac", "-b:a", "192k", "-ac", "2", "-ar", "48000",
+                "-t", f"{target_sec:.6f}",
+            ])
+        else:
+            cmd.extend([
+                "-f", "lavfi", "-t", f"{target_sec:.6f}",
+                "-i", "anullsrc=channel_layout=stereo:sample_rate=48000",
+                "-vf", video_filter,
+                "-map", "0:v:0", "-map", "1:a:0",
+                "-c:a", "aac", "-b:a", "192k", "-ac", "2", "-ar", "48000",
+                "-shortest",
+            ])
+    else:
+        cmd.extend(["-an", "-vf", video_filter])
+    cmd.extend([
+        "-frames:v", str(content_frames),
+        "-c:v", "libx264", "-preset", "fast", "-crf", "12",
+        "-pix_fmt", "yuv420p", "-r", str(fps),
+        str(dst),
+    ])
+    subprocess.run(cmd, check=True, capture_output=True)
 
 
 def _set_assembly_state(project_id: str, **fields) -> dict:
@@ -1341,11 +1381,12 @@ def assemble_feature(project_id: str):
         out_dir.mkdir(parents=True, exist_ok=True)
         segment_dir = out_dir / "segments"
         normalized_clips: list[Path] = []
+        has_soundtrack = bool(proj.album_path and Path(proj.album_path).is_file())
         for idx, (shot, clip) in enumerate(approved_clips):
             pct = 5 + int((idx / max(1, total)) * 75)
             _set_assembly_state(project_id, state="running", percent=pct, step=f"Normalizing shot {idx + 1}/{total} ({shot.title})…")
             normalized = segment_dir / f"{idx:04d}-{shot.id}.mp4"
-            _normalize_assembly_clip(clip, normalized, shot)
+            _normalize_assembly_clip(clip, normalized, shot, keep_audio=not has_soundtrack)
             normalized_clips.append(normalized)
 
         _set_assembly_state(project_id, state="running", percent=84, step="Concatenating clips…")
