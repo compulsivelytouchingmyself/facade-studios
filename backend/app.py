@@ -99,13 +99,32 @@ def _with_project_prompt(proj: Project, handwritten_prompt: str) -> str:
     return f"PROJECT-WIDE DIRECTION:\n{project_prompt}\n\nSHOT REQUEST:\n{shot_prompt}"
 
 
+def _normalize_lora_name(name: str) -> str:
+    """Ensure LoRAs inside unified LORAS_ROOT carry the ComfyUI `h3_studio/` prefix."""
+    clean = (name or "").strip().replace("\\", "/")
+    if not clean:
+        return ""
+    if "/" not in clean and (LORAS_ROOT / clean).is_file():
+        return f"h3_studio/{clean}"
+    return clean
+
+
 def _catalog_entries() -> list[CatalogEntry]:
-    return sync_catalog(LORA_CATALOG_PATH, LORAS_ROOT)
+    entries = sync_catalog(LORA_CATALOG_PATH, LORAS_ROOT)
+    normalized: list[CatalogEntry] = []
+    for entry in entries:
+        fixed_name = _normalize_lora_name(entry.filename)
+        if fixed_name != entry.filename:
+            normalized.append(CatalogEntry(entry.common_name, fixed_name, entry.mandatory_keywords))
+        else:
+            normalized.append(entry)
+    return normalized
 
 
 def _with_lora_keywords(prompt: str, lora_names: list[str]) -> str:
     """Prefix exact LoRA instructions after rewriting, at final render assembly."""
-    keywords = mandatory_keywords_for_files(_catalog_entries(), lora_names)
+    normalized_names = [_normalize_lora_name(name) for name in lora_names]
+    keywords = mandatory_keywords_for_files(_catalog_entries(), normalized_names)
     if not keywords:
         return prompt
     return f"Mandatory LoRA Keywords: {keywords}\n\n{prompt.strip()}"
@@ -400,7 +419,10 @@ async def _render_single_shot(project_id: str, shot_id: str, job_epoch: Optional
                 scheduler=shot.scheduler,
                 model_name=shot.model_name,
                 use_sparse_attention=shot.use_sparse_attention,
-                loras=[l.model_dump() for l in shot.loras],
+                loras=[
+                    {**l.model_dump(), "name": _normalize_lora_name(l.name)}
+                    for l in shot.loras
+                ],
                 picture_rel_paths=pic_rels,
                 audio_rel_paths=aud_rels,
                 filename_prefix=f"h3studio/{project_id}/{shot.id}/{take.id}",
@@ -1084,7 +1106,10 @@ async def queue_yolo_run(project_id: str, req: YoloRunRequest):
                 if clean_name and clean_name.casefold() not in seen_loras:
                     seen_loras.add(clean_name.casefold())
                     selected_loras.append(clean_name)
-        loras = [LoraConfig(name=fname, strength=item.lora_strength, enabled=True) for fname in selected_loras]
+        loras = [
+            LoraConfig(name=_normalize_lora_name(fname), strength=item.lora_strength, enabled=True)
+            for fname in selected_loras
+        ]
         shot = Shot(
             id=sid,
             index=base_idx + i,
