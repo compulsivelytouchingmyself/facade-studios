@@ -37,9 +37,7 @@ if [[ ! -f "$SETUP_SCRIPT" ]]; then
   exit 1
 fi
 
-sed -i 's/\r$//' "$SETUP_SCRIPT"
-chmod +x "$SETUP_SCRIPT"
-H3_STUDIO_DIR="$STUDIO_DIR" bash "$SETUP_SCRIPT"
+H3_STUDIO_DIR="$STUDIO_DIR" bash <(tr -d '\r' < "$SETUP_SCRIPT")
 
 echo ""
 echo "[facade] Installation complete."
