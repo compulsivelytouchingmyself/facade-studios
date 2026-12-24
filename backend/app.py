@@ -1294,19 +1294,22 @@ def _normalize_assembly_clip(
     shot: Shot,
     fps: int = 24,
     keep_audio: bool = False,
+    end_trim_frames: int = 0,
 ) -> None:
     """Remove a continuation prefix and produce exactly one shot's timeline frames."""
     total_frames = _probe_video_frame_count(src)
     overlap = max(0, int(shot.overlap_frames) + int(shot.seam_trim_frames)) if shot.mode == "continue" else 0
     start_frame = min(overlap, max(0, total_frames - 1))
     available_frames = max(1, total_frames - start_frame)
-    content_frames = max(1, round(float(shot.duration_sec) * fps))
-    end_frame = start_frame + min(available_frames, content_frames)
+    base_content_frames = max(1, round(float(shot.duration_sec) * fps))
+    target_content_frames = max(1, base_content_frames + int(end_trim_frames))
+    kept_frames = min(available_frames, target_content_frames)
+    end_frame = start_frame + kept_frames
 
-    # New renders contain overlap + the full requested content. Older renders
-    # included the overlap inside the requested duration; stretch only those
-    # legacy post-overlap frames so repaired masters keep their promised length.
-    timeline_scale = content_frames / float(min(available_frames, content_frames))
+    # When no end trim is requested on older renders that included overlap inside duration,
+    # stretch only those legacy post-overlap frames so repaired masters keep their promised length.
+    timeline_scale = 1.0 if int(end_trim_frames) != 0 else (base_content_frames / float(kept_frames))
+    out_frames = kept_frames if int(end_trim_frames) != 0 else base_content_frames
     video_filter = (
         f"trim=start_frame={start_frame}:end_frame={end_frame},"
         f"setpts={timeline_scale:.12f}*(PTS-STARTPTS),fps={fps}"
@@ -1316,7 +1319,7 @@ def _normalize_assembly_clip(
     if keep_audio:
         start_sec = start_frame / float(fps)
         end_sec = end_frame / float(fps)
-        target_sec = content_frames / float(fps)
+        target_sec = out_frames / float(fps)
         if _has_audio_stream(src):
             audio_filter = f"atrim=start={start_sec:.6f}:end={end_sec:.6f},asetpts=PTS-STARTPTS,aresample=48000"
             cmd.extend([
@@ -1338,7 +1341,7 @@ def _normalize_assembly_clip(
     else:
         cmd.extend(["-an", "-vf", video_filter])
     cmd.extend([
-        "-frames:v", str(content_frames),
+        "-frames:v", str(out_frames),
         "-c:v", "libx264", "-preset", "fast", "-crf", "12",
         "-pix_fmt", "yuv420p", "-r", str(fps),
         str(dst),
@@ -1371,7 +1374,11 @@ def preview_shot_seam(project_id: str, shot_id: str, payload: dict):
     shot = ordered[pos]
 
     trim_val = max(-60, min(60, int(payload.get("seam_trim_frames", shot.seam_trim_frames))))
+    end_trim_val = max(-60, min(60, int(payload.get("seam_end_trim_frames", shot.seam_end_trim_frames))))
+    xfade_val = max(0, min(12, int(payload.get("seam_crossfade_frames", shot.seam_crossfade_frames))))
     shot.seam_trim_frames = trim_val
+    shot.seam_end_trim_frames = end_trim_val
+    shot.seam_crossfade_frames = xfade_val
     save_project(proj)
 
     prev_take = next((t for t in prev_shot.takes if t.id == prev_shot.approved_take_id), None)
@@ -1389,7 +1396,8 @@ def preview_shot_seam(project_id: str, shot_id: str, payload: dict):
     cur_total = _probe_video_frame_count(cur_src)
 
     prev_overlap = max(0, int(prev_shot.overlap_frames) + int(prev_shot.seam_trim_frames)) if prev_shot.mode == "continue" else 0
-    prev_end = min(prev_total, prev_overlap + max(1, round(float(prev_shot.duration_sec) * fps)))
+    prev_base_end = prev_overlap + max(1, round(float(prev_shot.duration_sec) * fps))
+    prev_end = max(prev_overlap + 2, min(prev_total, prev_base_end + end_trim_val))
     prev_start = max(prev_overlap, prev_end - window_frames)
 
     effective_overlap = max(0, int(shot.overlap_frames) + trim_val) if shot.mode == "continue" else 0
@@ -1418,10 +1426,20 @@ def preview_shot_seam(project_id: str, shot_id: str, payload: dict):
 
     _cut_piece(prev_src, p1, prev_start, prev_end)
     _cut_piece(cur_src, p2, cur_start, cur_end)
+    if xfade_val > 0:
+        p1_dur = max(0.1, (prev_end - prev_start) / float(fps))
+        xf_dur = min(p1_dur * 0.4, xfade_val / float(fps))
+        xf_offset = max(0.0, p1_dur - xf_dur)
+        fc = (
+            f"[0:v:0][1:v:0]xfade=transition=fade:duration={xf_dur:.6f}:offset={xf_offset:.6f}[vout];"
+            f"[0:a:0][1:a:0]acrossfade=d={xf_dur:.6f}:c1=tri:c2=tri[aout]"
+        )
+    else:
+        fc = "[0:v:0][1:v:0]concat=n=2:v=1:a=0[vout];[0:a:0][1:a:0]concat=n=2:v=0:a=1[aout]"
     subprocess.run(
         [
             "ffmpeg", "-y", "-i", str(p1), "-i", str(p2),
-            "-filter_complex", "[0:v:0][1:v:0]concat=n=2:v=1:a=0[vout];[0:a:0][1:a:0]concat=n=2:v=0:a=1[aout]",
+            "-filter_complex", fc,
             "-map", "[vout]", "-map", "[aout]",
             "-c:v", "libx264", "-preset", "ultrafast", "-crf", "18", "-pix_fmt", "yuv420p",
             "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
@@ -1435,6 +1453,8 @@ def preview_shot_seam(project_id: str, shot_id: str, payload: dict):
     return {
         "preview_url": f"/media/projects/{project_id}/shots/{shot.id}/seam_preview.mp4?v={int(time.time() * 1000)}",
         "seam_trim_frames": trim_val,
+        "seam_end_trim_frames": end_trim_val,
+        "seam_crossfade_frames": xfade_val,
         "effective_overlap": effective_overlap,
     }
 
@@ -1466,7 +1486,10 @@ def assemble_feature(project_id: str):
             pct = 5 + int((idx / max(1, total)) * 75)
             _set_assembly_state(project_id, state="running", percent=pct, step=f"Normalizing shot {idx + 1}/{total} ({shot.title})…")
             normalized = segment_dir / f"{idx:04d}-{shot.id}.mp4"
-            _normalize_assembly_clip(clip, normalized, shot, keep_audio=not has_soundtrack)
+            next_end_trim = 0
+            if idx + 1 < total and approved_clips[idx + 1][0].mode == "continue":
+                next_end_trim = int(approved_clips[idx + 1][0].seam_end_trim_frames)
+            _normalize_assembly_clip(clip, normalized, shot, keep_audio=not has_soundtrack, end_trim_frames=next_end_trim)
             normalized_clips.append(normalized)
 
         _set_assembly_state(project_id, state="running", percent=84, step="Concatenating clips…")
@@ -1504,12 +1527,41 @@ def assemble_feature(project_id: str):
             inputs: list[str] = []
             for clip_path in normalized_clips:
                 inputs.extend(["-i", str(clip_path)])
-            a_labels = "".join(f"[{i}:a:0]" for i in range(len(normalized_clips)))
-            v_labels = "".join(f"[{i}:v:0]" for i in range(len(normalized_clips)))
-            filter_complex = (
-                f"{v_labels}concat=n={len(normalized_clips)}:v=1:a=0[vout];"
-                f"{a_labels}concat=n={len(normalized_clips)}:v=0:a=1[aout]"
-            )
+            fps = 24
+            xfades = [
+                max(0, min(12, int(approved_clips[i][0].seam_crossfade_frames))) if i > 0 and approved_clips[i][0].mode == "continue" else 0
+                for i in range(len(normalized_clips))
+            ]
+            if any(x > 0 for x in xfades) and len(normalized_clips) > 1:
+                durations = [_probe_video_frame_count(p) / float(fps) for p in normalized_clips]
+                v_prev = "[0:v:0]"
+                a_prev = "[0:a:0]"
+                cum_dur = durations[0]
+                parts: list[str] = []
+                for i in range(1, len(normalized_clips)):
+                    xf = xfades[i]
+                    v_out = "[vout]" if i == len(normalized_clips) - 1 else f"[vx{i}]"
+                    a_out = "[aout]" if i == len(normalized_clips) - 1 else f"[ax{i}]"
+                    if xf > 0:
+                        xf_dur = min(durations[i - 1] * 0.4, durations[i] * 0.4, xf / float(fps))
+                        offset = max(0.0, cum_dur - xf_dur)
+                        parts.append(f"{v_prev}[{i}:v:0]xfade=transition=fade:duration={xf_dur:.6f}:offset={offset:.6f}{v_out}")
+                        parts.append(f"{a_prev}[{i}:a:0]acrossfade=d={xf_dur:.6f}:c1=tri:c2=tri{a_out}")
+                        cum_dur = cum_dur + durations[i] - xf_dur
+                    else:
+                        parts.append(f"{v_prev}[{i}:v:0]concat=n=2:v=1:a=0{v_out}")
+                        parts.append(f"{a_prev}[{i}:a:0]concat=n=2:v=0:a=1{a_out}")
+                        cum_dur += durations[i]
+                    v_prev = v_out
+                    a_prev = a_out
+                filter_complex = ";".join(parts)
+            else:
+                a_labels = "".join(f"[{i}:a:0]" for i in range(len(normalized_clips)))
+                v_labels = "".join(f"[{i}:v:0]" for i in range(len(normalized_clips)))
+                filter_complex = (
+                    f"{v_labels}concat=n={len(normalized_clips)}:v=1:a=0[vout];"
+                    f"{a_labels}concat=n={len(normalized_clips)}:v=0:a=1[aout]"
+                )
             subprocess.run(
                 [
                     "ffmpeg", "-y",

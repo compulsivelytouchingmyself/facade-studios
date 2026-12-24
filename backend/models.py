@@ -56,7 +56,9 @@ class Shot(BaseModel):
     parent_shot_id: Optional[str] = None
     parent_take_id: Optional[str] = None
     overlap_frames: int = 39  # 22, 39, or 56
-    seam_trim_frames: int = 0  # Fine-tune adjustment applied on assembly/seam preview (+/- frames)
+    seam_trim_frames: int = 0  # Fine-tune adjustment on this shot's start (+/- frames)
+    seam_end_trim_frames: int = 0  # Fine-tune adjustment on the previous shot's end (+/- frames)
+    seam_crossfade_frames: int = 0  # Optional micro-crossfade at the cut (0, 2, 4, or 6 frames)
     megapixels: float = 0.6
     aspect_ratio: str = "16:9 (Widescreen)"
     steps: int = 8

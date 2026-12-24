@@ -55,6 +55,8 @@ export interface Shot {
   parent_take_id?: string;
   overlap_frames: number;
   seam_trim_frames?: number;
+  seam_end_trim_frames?: number;
+  seam_crossfade_frames?: number;
   megapixels: number;
   aspect_ratio: string;
   steps: number;

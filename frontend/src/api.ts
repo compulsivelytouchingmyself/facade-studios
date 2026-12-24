@@ -146,13 +146,29 @@ export const api = {
       body: JSON.stringify({ take_id: takeId }),
     }),
 
-  previewSeam: (projectId: string, shotId: string, seamTrimFrames: number) =>
-    jsonFetch<{ preview_url: string; seam_trim_frames: number; effective_overlap: number }>(
+  previewSeam: (
+    projectId: string,
+    shotId: string,
+    seamTrimFrames: number,
+    seamEndTrimFrames = 0,
+    seamCrossfadeFrames = 0,
+  ) =>
+    jsonFetch<{
+      preview_url: string;
+      seam_trim_frames: number;
+      seam_end_trim_frames: number;
+      seam_crossfade_frames: number;
+      effective_overlap: number;
+    }>(
       `/api/projects/${projectId}/shots/${shotId}/seam-preview`,
       {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ seam_trim_frames: seamTrimFrames }),
+        body: JSON.stringify({
+          seam_trim_frames: seamTrimFrames,
+          seam_end_trim_frames: seamEndTrimFrames,
+          seam_crossfade_frames: seamCrossfadeFrames,
+        }),
       },
     ),
 
