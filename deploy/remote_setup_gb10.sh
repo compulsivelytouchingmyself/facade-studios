@@ -4,10 +4,16 @@ set -Eeuo pipefail
 # Multi-arch (ARM64 GB10/DGX Spark & x86_64 H200/H100/B200/RTX) setup for Facade Studios + headless ComfyUI
 STUDIO_DIR="${H3_STUDIO_DIR:-/workspace/h3-studio}"
 COMFY_DIR="${H3_COMFY_DIR:-/workspace/ComfyUI}"
-DATA_ROOT="${H3_DATA_ROOT:-/workspace/h3.user.data}"
+# Always use the unified /workspace/h3.user.data layout unless explicitly set to another custom dir
+if [[ -z "${H3_DATA_ROOT:-}" ]] || [[ "$H3_DATA_ROOT" == "/workspace/facade/data" ]] || [[ "$H3_DATA_ROOT" == "/workspace/h3_studio_data" ]]; then
+  DATA_ROOT="/workspace/h3.user.data"
+else
+  DATA_ROOT="$H3_DATA_ROOT"
+fi
 LORA_DIR="$DATA_ROOT/lora"
 PROJECTS_DATA_DIR="$DATA_ROOT/projects"
 OUTPUTS_DATA_DIR="$DATA_ROOT/outputs"
+echo "[facade] Unified user data: $DATA_ROOT (lora, projects, outputs)"
 REWRITER_DIR="${H3_REWRITER_DIR:-/workspace/h3-rewriter}"
 VENV="/venv/main"
 PY="$VENV/bin/python"

@@ -686,14 +686,22 @@ async def system_status():
     available_unets = sorted(
         p.name for p in (models_dir / "diffusion_models").glob("*.safetensors")
     ) if (models_dir / "diffusion_models").is_dir() else []
-    loras_root = LORAS_ROOT
+    available_set: set[str] = set()
+    # Always scan the unified user LoRA dir directly (Path.rglob does not follow symlinks).
+    if LORAS_ROOT.is_dir():
+        for p in LORAS_ROOT.rglob("*.safetensors"):
+            if _is_valid_safetensors(p):
+                rel = p.relative_to(LORAS_ROOT).as_posix()
+                available_set.add(f"h3_studio/{rel}")
     comfy_loras_root = models_dir / "loras"
-    scan_root = comfy_loras_root if comfy_loras_root.is_dir() else loras_root
-    available_loras = sorted(
-        p.relative_to(scan_root).as_posix()
-        for p in scan_root.rglob("*.safetensors")
-        if _is_valid_safetensors(p)
-    ) if scan_root.is_dir() else []
+    if comfy_loras_root.is_dir():
+        for p in comfy_loras_root.rglob("*.safetensors"):
+            rel = p.relative_to(comfy_loras_root).as_posix()
+            if rel.startswith("h3_studio/"):
+                continue
+            if _is_valid_safetensors(p):
+                available_set.add(rel)
+    available_loras = sorted(available_set)
     catalog = _catalog_entries()
     return {
         "comfy": comfy,
