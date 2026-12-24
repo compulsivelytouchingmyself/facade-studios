@@ -352,7 +352,11 @@ export default function App() {
   };
 
   const handleRewritePrompt = async () => {
-    if (!project || !activeShot || !ideaInput.trim()) return;
+    const promptIdea = (ideaInput || activeShot?.user_prompt || '').trim();
+    if (!project || !activeShot || !promptIdea) {
+      setErrorMsg('Enter a shot prompt before clicking Upscale with H3 Prompt AI.');
+      return;
+    }
     setRewriting(true);
     try {
       const assetMap = new Map(project.assets.map((a) => [a.id, a]));
@@ -363,7 +367,7 @@ export default function App() {
       ];
       const res = await api.rewritePrompt({
         project_id: project.id,
-        idea: ideaInput.trim(),
+        idea: promptIdea,
         duration_sec: activeShot.duration_sec,
         aspect_ratio: activeShot.aspect_ratio,
         mode: activeShot.mode,
@@ -373,9 +377,11 @@ export default function App() {
         audio_roles: audRoles,
         lora_names: activeShot.loras.filter((lora) => lora.enabled).map((lora) => lora.name),
       });
-      const updated = { ...activeShot, sections: res.sections, raw_prompt: res.compiled_prompt };
-      updateActiveShot({ sections: res.sections, raw_prompt: res.compiled_prompt });
+      const updated = { ...activeShot, user_prompt: promptIdea, sections: res.sections, raw_prompt: res.compiled_prompt };
+      updateActiveShot({ user_prompt: promptIdea, sections: res.sections, raw_prompt: res.compiled_prompt });
       await saveActiveShot(updated);
+    } catch (e: any) {
+      setErrorMsg(`Prompt upscale failed: ${e.message}`);
     } finally {
       setRewriting(false);
     }
