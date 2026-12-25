@@ -654,8 +654,25 @@ export default function App() {
     try {
       const seedVal = parseLockedSeedInput();
       await api.updateProjectSettings(project.id, hfRepoInput, hfSyncEnabled, projectPromptInput, seedVal);
-      const p = await api.syncProjectHf(project.id);
+      const p = await api.syncProjectHfBoth(project.id);
       setProject(p);
+      await refreshAll(project.id);
+    } catch (e: any) {
+      setErrorMsg(e.message);
+    } finally {
+      setSyncingHf(false);
+    }
+  };
+
+  const handlePullHfNow = async () => {
+    if (!project) return;
+    setSyncingHf(true);
+    try {
+      const seedVal = parseLockedSeedInput();
+      await api.updateProjectSettings(project.id, hfRepoInput, hfSyncEnabled, projectPromptInput, seedVal);
+      const p = await api.pullProjectHf(project.id);
+      setProject(p);
+      await refreshAll(project.id);
     } catch (e: any) {
       setErrorMsg(e.message);
     } finally {
@@ -2517,10 +2534,14 @@ export default function App() {
 
                 <section className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-4 space-y-3">
                   <div className="text-xs font-semibold uppercase tracking-wider text-zinc-400 flex items-center gap-1.5"><CloudUpload className="w-3.5 h-3.5 text-emerald-400" /> HF Full-Studio Backup</div>
-                  <p className="text-xs leading-5 text-zinc-500">Backs up every project, reference, soundtrack, rendered take, overlap artifact, and assembled output.</p>
+                  <p className="text-xs leading-5 text-zinc-500">Backs up and pulls every project, reference, soundtrack, rendered take, overlap artifact, and assembled output (non-destructive, never deletes).</p>
                   <div className="flex overflow-hidden rounded border border-zinc-800 bg-zinc-950 focus-within:border-emerald-500"><span className="flex items-center border-r border-zinc-800 bg-zinc-900 px-2 text-[11px] text-zinc-500">hf://buckets/</span><input className="min-w-0 flex-1 bg-transparent px-2 py-2 text-xs outline-none" placeholder="username/bucket" value={hfRepoInput} onChange={(e) => setHfRepoInput(shortBucketTarget(e.target.value))} /></div>
-                  <label className="flex items-center gap-2 text-xs text-zinc-300"><input type="checkbox" checked={hfSyncEnabled} onChange={(e) => setHfSyncEnabled(e.target.checked)} /> Auto-sync after completed generation batches</label>
-                  <div className="flex gap-2"><button onClick={handleSaveHfSettings} className="flex-1 py-2 rounded bg-zinc-800 hover:bg-zinc-700 text-xs">Save Backup Settings</button><button onClick={handleSyncHfNow} disabled={syncingHf || !hfRepoInput.trim()} className="flex-1 py-2 rounded bg-emerald-600/25 hover:bg-emerald-600/40 border border-emerald-500/40 text-emerald-200 text-xs">{syncingHf ? 'Syncing…' : 'Sync Everything Now'}</button></div>
+                  <label className="flex items-center gap-2 text-xs text-zinc-300"><input type="checkbox" checked={hfSyncEnabled} onChange={(e) => setHfSyncEnabled(e.target.checked)} /> Auto-push after completed generation batches</label>
+                  <div className="grid grid-cols-2 gap-2">
+                    <button onClick={handleSaveHfSettings} className="col-span-2 py-2 rounded bg-zinc-800 hover:bg-zinc-700 text-xs">Save Backup Settings</button>
+                    <button onClick={handlePullHfNow} disabled={syncingHf || !hfRepoInput.trim()} className="py-2 rounded bg-sky-600/20 hover:bg-sky-600/35 border border-sky-500/40 text-sky-200 text-xs disabled:opacity-40">{syncingHf ? 'Syncing…' : 'Pull from Bucket ↓'}</button>
+                    <button onClick={handleSyncHfNow} disabled={syncingHf || !hfRepoInput.trim()} className="py-2 rounded bg-emerald-600/25 hover:bg-emerald-600/40 border border-emerald-500/40 text-emerald-200 text-xs disabled:opacity-40">{syncingHf ? 'Syncing…' : 'Two-Way Sync ↕'}</button>
+                  </div>
                   {project.last_hf_sync_status && <div className="text-xs text-zinc-400 break-words">{project.last_hf_sync_status}</div>}
                 </section>
               </div>

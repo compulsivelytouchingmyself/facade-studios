@@ -252,27 +252,69 @@ def _probe_gpu_stats() -> Optional[dict]:
     return gpus[0] if gpus else None
 
 
-def _sync_project_to_hf_sync(project_id: str) -> Project:
-    """Sync the entire Studio project store to the configured Hugging Face Bucket."""
-    proj = load_project(project_id)
-    target = proj.hf_sync_repo.strip()
-    if not target:
+def _resolve_hf_bucket_uri(target: str) -> str:
+    cleaned = target.strip()
+    if not cleaned:
         raise ValueError("No Hugging Face bucket configured (e.g. hf://buckets/username/bucketname).")
+    if cleaned.startswith("hf://buckets/") or "/" in cleaned:
+        bucket_uri = cleaned if cleaned.startswith("hf://buckets/") else f"hf://buckets/{cleaned.lstrip('/')}"
+        return bucket_uri.rstrip("/")
+    raise ValueError("Bucket target must be hf://buckets/username/bucketname or username/bucketname")
 
+
+def _sync_project_to_hf_sync(project_id: str) -> Project:
+    """Push the entire Studio project store to the configured Hugging Face Bucket."""
+    proj = load_project(project_id)
+    bucket_dest = _resolve_hf_bucket_uri(proj.hf_sync_repo)
     hf_bin = shutil.which("hf") or "/venv/main/bin/hf"
 
-    if target.startswith("hf://buckets/") or "/" in target:
-        bucket_uri = target if target.startswith("hf://buckets/") else f"hf://buckets/{target.lstrip('/')}"
-        bucket_dest = bucket_uri.rstrip("/")
-        cmd = [hf_bin, "sync", str(PROJECTS_DIR), bucket_dest]
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
-        if proc.returncode != 0:
-            raise RuntimeError(proc.stderr.strip() or proc.stdout.strip() or f"hf sync exited {proc.returncode}")
-    else:
-        raise ValueError("Bucket target must be hf://buckets/username/bucketname or username/bucketname")
+    cmd = [hf_bin, "sync", str(PROJECTS_DIR), bucket_dest]
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+    if proc.returncode != 0:
+        raise RuntimeError(proc.stderr.strip() or proc.stdout.strip() or f"hf sync exited {proc.returncode}")
 
     proj.last_hf_sync_at = _now_iso()
-    proj.last_hf_sync_status = f"Full Studio backup synced to {bucket_dest}"
+    proj.last_hf_sync_status = f"Pushed local projects to {bucket_dest}"
+    return save_project(proj)
+
+
+def _pull_projects_from_hf_sync(project_id: str) -> Project:
+    """Pull projects from the configured Hugging Face Bucket into local PROJECTS_DIR (non-destructive)."""
+    proj = load_project(project_id)
+    bucket_src = _resolve_hf_bucket_uri(proj.hf_sync_repo)
+    hf_bin = shutil.which("hf") or "/venv/main/bin/hf"
+    PROJECTS_DIR.mkdir(parents=True, exist_ok=True)
+
+    cmd = [hf_bin, "sync", bucket_src, str(PROJECTS_DIR)]
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+    if proc.returncode != 0:
+        raise RuntimeError(proc.stderr.strip() or proc.stdout.strip() or f"hf sync pull exited {proc.returncode}")
+
+    # Re-load current project in case the bucket contained newer metadata for it, then record status.
+    proj = load_project(project_id)
+    proj.last_hf_sync_at = _now_iso()
+    proj.last_hf_sync_status = f"Pulled projects from {bucket_src}"
+    return save_project(proj)
+
+
+def _two_way_sync_hf_sync(project_id: str) -> Project:
+    """Non-destructive two-way sync: pull bucket -> local first, then push local -> bucket."""
+    proj = load_project(project_id)
+    bucket_uri = _resolve_hf_bucket_uri(proj.hf_sync_repo)
+    hf_bin = shutil.which("hf") or "/venv/main/bin/hf"
+    PROJECTS_DIR.mkdir(parents=True, exist_ok=True)
+
+    pull_proc = subprocess.run([hf_bin, "sync", bucket_uri, str(PROJECTS_DIR)], capture_output=True, text=True, timeout=600)
+    if pull_proc.returncode != 0:
+        raise RuntimeError(pull_proc.stderr.strip() or pull_proc.stdout.strip() or f"hf sync pull exited {pull_proc.returncode}")
+
+    push_proc = subprocess.run([hf_bin, "sync", str(PROJECTS_DIR), bucket_uri], capture_output=True, text=True, timeout=600)
+    if push_proc.returncode != 0:
+        raise RuntimeError(push_proc.stderr.strip() or push_proc.stdout.strip() or f"hf sync push exited {push_proc.returncode}")
+
+    proj = load_project(project_id)
+    proj.last_hf_sync_at = _now_iso()
+    proj.last_hf_sync_status = f"Two-way synced with {bucket_uri}"
     return save_project(proj)
 
 
@@ -886,6 +928,28 @@ async def sync_project_hf(project_id: str):
             synced = load_project(project_id)
             synced.sync_after_render = True
             synced.last_hf_sync_status = "Current files synced; final rendered clips will sync when this render chain finishes."
+            return save_project(synced)
+        return synced
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/api/projects/{project_id}/pull-hf", response_model=Project)
+async def pull_project_hf(project_id: str):
+    try:
+        return await asyncio.to_thread(_pull_projects_from_hf_sync, project_id)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/api/projects/{project_id}/sync-hf-both", response_model=Project)
+async def sync_project_hf_both(project_id: str):
+    try:
+        synced = await asyncio.to_thread(_two_way_sync_hf_sync, project_id)
+        if active_render_info.get("state") == "rendering":
+            synced = load_project(project_id)
+            synced.sync_after_render = True
+            synced.last_hf_sync_status = "Two-way synced; final rendered clips will push when this render chain finishes."
             return save_project(synced)
         return synced
     except Exception as exc:

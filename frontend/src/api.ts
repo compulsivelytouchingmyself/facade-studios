@@ -151,6 +151,10 @@ export const api = {
     }),
   syncProjectHf: (projectId: string) =>
     jsonFetch<Project>(`/api/projects/${projectId}/sync-hf`, { method: 'POST' }),
+  pullProjectHf: (projectId: string) =>
+    jsonFetch<Project>(`/api/projects/${projectId}/pull-hf`, { method: 'POST' }),
+  syncProjectHfBoth: (projectId: string) =>
+    jsonFetch<Project>(`/api/projects/${projectId}/sync-hf-both`, { method: 'POST' }),
   getProject: (id: string) => jsonFetch<Project>(`/api/projects/${id}`),
   shotAudioPreviewUrl: (projectId: string, shotId: string) =>
     `/api/projects/${projectId}/shots/${shotId}/audio-preview`,
