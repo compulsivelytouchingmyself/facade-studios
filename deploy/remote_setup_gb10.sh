@@ -26,6 +26,14 @@ case "$ARCH" in
   *) echo "[facade] Unsupported CPU architecture: $ARCH" >&2; exit 1 ;;
 esac
 
+# Ensure system CUDA Toolkit is installed so standalone llama-server can use the GPU
+# (PyTorch bundles its own CUDA runtime, but llama.cpp links against system CUDA libs).
+if ! command -v nvcc >/dev/null 2>&1; then
+  echo "[facade] System CUDA Toolkit (nvcc) not found; installing cuda-toolkit..."
+  apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends cuda-toolkit \
+    || echo "[facade] WARNING: Could not auto-install cuda-toolkit; llama-server may fall back to CPU."
+fi
+
 # Detect CUDA major version (default 13 on arm64, 12 on x64 if undetectable)
 CUDA_MAJOR=""
 if command -v nvcc >/dev/null 2>&1; then
@@ -207,6 +215,9 @@ if [[ ! -x "$LLAMA_DIR/llama-server" ]]; then
     -o "$REWRITER_DIR/runtime/$LLAMA_ARCHIVE"
   tar -xzf "$REWRITER_DIR/runtime/$LLAMA_ARCHIVE" -C "$LLAMA_PARENT"
 fi
+if ! LD_LIBRARY_PATH="$LLAMA_DIR:/usr/local/cuda/lib64:${LD_LIBRARY_PATH:-}" "$LLAMA_DIR/llama-server" --list-devices 2>/dev/null | grep -qi "CUDA"; then
+  echo "[facade] WARNING: llama-server did not detect a CUDA GPU device (--list-devices). Prompt enhancing may run on CPU."
+fi
 
 echo "[facade] Verifying / downloading the H3 prompt rewriter..."
 "$PY" - "$MODEL_DIR" <<'PY'
@@ -306,7 +317,7 @@ stopsignal=TERM
 stopwaitsecs=30
 stdout_logfile=/workspace/logs/h3-prompt-rewriter.log
 stderr_logfile=/workspace/logs/h3-prompt-rewriter.err.log
-environment=LD_LIBRARY_PATH="$LLAMA_DIR",CUDA_VISIBLE_DEVICES="0"
+environment=LD_LIBRARY_PATH="$LLAMA_DIR:/usr/local/cuda/lib64",CUDA_VISIBLE_DEVICES="0"
 EOF
 
 if ! supervisorctl status >/dev/null 2>&1; then
