@@ -8,12 +8,12 @@ The repository is a public snapshot of the working GB10 studio. Model weights, r
 
 Facade Studios has been tested and confirmed working end-to-end on:
 
-| Configuration | Architecture | Mode | Notes |
-| --- | --- | --- | --- |
-| **NVIDIA H200** | `x86_64` | Single GPU | Auto-selects `int8_convrot` text encoder + `--highvram` |
-| **NVIDIA RTX PRO 6000** | `x86_64` | Single GPU | Auto-detected CUDA/VRAM settings |
-| **NVIDIA GB10** | `arm64` | Single GPU | Unified memory, `nvfp4_awq` text encoder + `--highvram` |
-| **2× NVIDIA RTX PRO 6000** | `x86_64` | Dual GPU | Auto-spawns 2 ComfyUI workers (`:8188`, `:8189`); confirmed ~2.5 min per 12s generation |
+| Configuration | Architecture | Mode | Typical 12s Generation | Notes |
+| --- | --- | --- | --- | --- |
+| **NVIDIA H200** | `x86_64` | Single GPU | — | Auto-selects `int8_convrot` text encoder + `--highvram` |
+| **NVIDIA RTX PRO 6000** | `x86_64` | Single GPU | ~5–6 min | Auto-detected CUDA/VRAM settings |
+| **NVIDIA GB10** | `arm64` | Single GPU | ~10 min | Unified memory, `nvfp4_awq` text encoder + `--highvram` |
+| **2× NVIDIA RTX PRO 6000** | `x86_64` | Dual GPU | ~2.5 min | Auto-spawns 2 ComfyUI workers (`:8188`, `:8189`) |
 
 ## What is in the Studio
 
