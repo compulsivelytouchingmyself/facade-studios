@@ -121,7 +121,7 @@ If you prefer to clone and run each step yourself on the cloud instance:
    ```bash
    export H3_STUDIO_DIR=/workspace/h3-studio
    export H3_COMFY_DIR=/workspace/ComfyUI
-   export H3_DATA_ROOT=/workspace/h3_studio_data
+   export H3_DATA_ROOT=/workspace/h3.user.data
    export H3_REWRITER_DIR=/workspace/h3-rewriter
    # Optional: force a specific text encoder (nvfp4_awq, int8_convrot, or bf16)
    # export H3_TEXT_ENCODER=qwen3vl_32b_minimax_h3_int8_convrot.safetensors
