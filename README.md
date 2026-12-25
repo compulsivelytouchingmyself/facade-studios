@@ -4,6 +4,17 @@ Facade Studios is a local-first production interface for MiniMax H3 video genera
 
 The repository is a public snapshot of the working GB10 studio. Model weights, rendered clips, project data, credentials, and Hugging Face bucket contents are deliberately not included.
 
+## Verified Hardware
+
+Facade Studios has been tested and confirmed working end-to-end on:
+
+| Configuration | Architecture | Mode | Notes |
+| --- | --- | --- | --- |
+| **NVIDIA H200** | `x86_64` | Single GPU | Auto-selects `int8_convrot` text encoder + `--highvram` |
+| **NVIDIA RTX PRO 6000** | `x86_64` | Single GPU | Auto-detected CUDA/VRAM settings |
+| **NVIDIA GB10** | `arm64` | Single GPU | Unified memory, `nvfp4_awq` text encoder + `--highvram` |
+| **2× NVIDIA RTX PRO 6000** | `x86_64` | Dual GPU | Auto-spawns 2 ComfyUI workers (`:8188`, `:8189`); confirmed ~2.5 min per 12s generation |
+
 ## What is in the Studio
 
 - Normal mode with configurable takes, per-shot review, approval, cancellation, and continuation.
@@ -66,7 +77,7 @@ The installer packages only the application source and sends it over SSH. On the
 3. Downloads the H3 diffusion model, architecture-appropriate text encoder (`nvfp4_awq` on Blackwell `sm_100+` / GB10; `int8_convrot` on Hopper/Ada/Ampere such as H200, H100, L40S, and A100; override with `H3_TEXT_ENCODER`), video/audio VAEs, and spatial latent upscaler.
 4. Auto-detects CPU architecture (`arm64` / `x64`) and CUDA major version (`12.8` / `13.5`) to download the matching CUDA `llama.cpp` runtime and the Q5 H3 Ref2VA prompt-rewriter model.
 5. Builds the React frontend.
-6. Registers the prompt rewriter, ComfyUI (enabling `--highvram` automatically for unified-memory or `>= 64 GB` VRAM GPUs; override with `H3_COMFY_VRAM_FLAG`), and Facade backend as Supervisor services.
+6. Registers the prompt rewriter (pinned to GPU 0), ComfyUI (enabling `--highvram` automatically for unified-memory or `>= 64 GB` VRAM GPUs; on multi-GPU hosts, automatically spawns one pinned ComfyUI worker per GPU on ports `8188`, `8189`, … and exports `H3_COMFY_URLS`; override with `H3_COMFY_VRAM_FLAG`), and Facade backend as Supervisor services.
 7. Runs the Studio on remote port 7860 and opens a private local SSH tunnel to it.
 
 Large model assets are cached under `/workspace`, so rerunning the installer reuses completed downloads. All user-owned files live together in one unified folder:
