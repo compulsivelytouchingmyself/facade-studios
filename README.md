@@ -22,7 +22,7 @@ Facade Studios has been tested and confirmed working end-to-end on:
 - Retry that resumes the failed YOLO shot and then continues through the remaining chain.
 - A project-wide direction field injected before each shot prompt and before prompt expansion.
 - A local multimodal H3 prompt rewriter powered by the Qwen3.8 27B Ref2VA GGUF.
-- A Markdown-backed LoRA catalog with space-free common names and mandatory prompt keywords. YOLO lists can select one inline with `prompt/////CommonName`; unknown names are skipped without stopping the chain.
+- A Markdown-backed LoRA catalog with space-free common names, mandatory prompt keywords, and per-LoRA default strengths (`0.0`–`2.0`). See [LORA_CATALOG.example.md](LORA_CATALOG.example.md) for the exact format to place at `/workspace/h3.user.data/lora/LORA_CATALOG.md`. YOLO lists can select one or more inline with `prompt/////CommonA,CommonB`; unknown names are skipped without stopping the chain.
 - Per-shot LoRA selection and a reusable browser-side reference-image library.
 - A persisted live elapsed timer on the take that is actually rendering.
 - Audio chunk playback at the shot level, reference-audio preservation instructions, and overlapping continuation.
