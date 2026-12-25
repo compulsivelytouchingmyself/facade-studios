@@ -198,11 +198,20 @@ python3 -m manager update
 
 The manager prints every phase and command. It fetches the active branch from GitHub, stops the Supervisor-managed Studio or any checkout-owned Vite/FastAPI processes, fast-forwards without overwriting local tracked edits, refreshes Python and npm dependencies, rebuilds React, relaunches the Studio, and waits for the health endpoint. In production, the compiled React frontend is served by FastAPI on port 7860, so both halves relaunch together as `h3-studio`. ComfyUI and the prompt-rewriter remain resident while the interface updates.
 
+To also pull the H3 LoRA pack (and its `LORA_CATALOG.md`, if present) from `hf://buckets/Quantumbraid/h3.lora` into `/workspace/h3.user.data/lora/`:
+
+```bash
+python3 -m manager update --extras
+```
+
+It runs `hf sync hf://buckets/Quantumbraid/h3.lora /workspace/h3.user.data/lora` incrementally before relaunching, so only new or changed files are downloaded. Override the bucket with `H3_EXTRAS_BUCKET=username/bucket` if needed.
+
 Useful checks:
 
 ```bash
 python3 -m manager status
 python3 -m manager update --dry-run
+python3 -m manager update --extras --dry-run
 ```
 
 The updater is for Git source installations. A running immutable container should be replaced with the latest `cr.hf.co/quantumbraid/facade-studios-gb10` image instead of modifying its filesystem in place.

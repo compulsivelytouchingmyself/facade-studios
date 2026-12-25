@@ -25,6 +25,7 @@ STATE_DIR = Path(os.environ.get("FACADE_MANAGER_STATE_DIR", ROOT / ".facade-mana
 LOG_DIR = Path(os.environ.get("FACADE_MANAGER_LOG_DIR", STATE_DIR / "logs"))
 BACKEND_PID = STATE_DIR / "backend.pid"
 FRONTEND_PID = STATE_DIR / "frontend.pid"
+DEFAULT_EXTRAS_BUCKET = "hf://buckets/Quantumbraid/h3.lora"
 
 
 class ManagerError(RuntimeError):
@@ -280,7 +281,29 @@ def wait_for_health(timeout: int = 90) -> None:
     raise ManagerError(f"Studio did not become healthy within {timeout}s: {last_error}")
 
 
-def update(*, remote: str, branch: str | None, dry_run: bool) -> None:
+def _extras_lora_dir() -> Path:
+    data_root = Path(os.environ.get("H3_DATA_ROOT", "/workspace/h3.user.data")).expanduser()
+    return Path(os.environ.get("H3_LORA_DIR", str(data_root / "lora"))).expanduser()
+
+
+def _extras_bucket_uri() -> str:
+    raw = (os.environ.get("H3_EXTRAS_BUCKET") or DEFAULT_EXTRAS_BUCKET).strip()
+    if raw.startswith("hf://buckets/"):
+        return raw.rstrip("/")
+    return f"hf://buckets/{raw.lstrip('/')}".rstrip("/")
+
+
+def sync_extras_bucket() -> None:
+    bucket_src = _extras_bucket_uri()
+    lora_dir = _extras_lora_dir()
+    lora_dir.mkdir(parents=True, exist_ok=True)
+    hf_bin = shutil.which("hf") or "/venv/main/bin/hf"
+    announce("extras", f"Syncing LoRAs from {bucket_src} -> {lora_dir}")
+    run([hf_bin, "sync", bucket_src, str(lora_dir)])
+    announce("extras", "Extras LoRA bucket sync completed.")
+
+
+def update(*, remote: str, branch: str | None, dry_run: bool, extras: bool = False) -> None:
     require_checkout()
     branch = branch or current_branch()
     announce("update", f"Checkout: {ROOT}")
@@ -289,7 +312,10 @@ def update(*, remote: str, branch: str | None, dry_run: bool) -> None:
     if dirty:
         raise ManagerError("Tracked files have local changes; commit or stash them before updating:\n" + dirty)
     if dry_run:
-        announce("dry-run", "Would fetch GitHub, stop Facade/Vite, fast-forward, install dependencies, build React, relaunch, and health-check.")
+        msg = "Would fetch GitHub, stop Facade/Vite, fast-forward, install dependencies, build React, relaunch, and health-check."
+        if extras:
+            msg += f" Would also sync extras from {_extras_bucket_uri()} -> {_extras_lora_dir()}."
+        announce("dry-run", msg)
         return
 
     announce("git", "Fetching the requested GitHub branch before downtime.")
@@ -300,6 +326,8 @@ def update(*, remote: str, branch: str | None, dry_run: bool) -> None:
         announce("git", "Fast-forwarding the working checkout.")
         run(["git", "merge", "--ff-only", f"{remote}/{branch}"])
         install_and_build()
+        if extras:
+            sync_extras_bucket()
         start_services(state)
         restarted = True
         wait_for_health()
@@ -332,6 +360,11 @@ def build_parser() -> argparse.ArgumentParser:
     update_parser.add_argument("--remote", default="origin")
     update_parser.add_argument("--branch")
     update_parser.add_argument("--dry-run", action="store_true")
+    update_parser.add_argument(
+        "--extras",
+        action="store_true",
+        help=f"Also sync LoRAs (and LORA_CATALOG.md) from {DEFAULT_EXTRAS_BUCKET} into H3_LORA_DIR",
+    )
     sub.add_parser("status", help="Show the managed Studio process state")
     return parser
 
@@ -340,7 +373,7 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
         if args.command == "update":
-            update(remote=args.remote, branch=args.branch, dry_run=args.dry_run)
+            update(remote=args.remote, branch=args.branch, dry_run=args.dry_run, extras=args.extras)
         elif args.command == "status":
             status()
         return 0
