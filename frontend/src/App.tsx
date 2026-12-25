@@ -151,6 +151,7 @@ export default function App() {
   const [hfRepoInput, setHfRepoInput] = useState('');
   const [hfSyncEnabled, setHfSyncEnabled] = useState(false);
   const [projectPromptInput, setProjectPromptInput] = useState('');
+  const [lockedSeedInput, setLockedSeedInput] = useState('');
   const [syncingHf, setSyncingHf] = useState(false);
   const [studioMode, setStudioMode] = useState<'normal' | 'yolo'>('normal');
   const [yoloShots, setYoloShots] = useState<YoloShotDraft[]>([
@@ -219,6 +220,7 @@ export default function App() {
         setHfRepoInput(shortBucketTarget(p.hf_sync_repo || ''));
         setHfSyncEnabled(Boolean(p.hf_sync_enabled));
         setProjectPromptInput(p.project_prompt || '');
+        setLockedSeedInput(p.locked_seed != null ? String(p.locked_seed) : '');
         if (!activeShotId && p.shots.length > 0) {
           setActiveShotId(p.shots[0].id);
         }
@@ -630,17 +632,28 @@ export default function App() {
     }
   };
 
+  const parseLockedSeedInput = (): number | null => {
+    const trimmed = lockedSeedInput.trim();
+    if (!trimmed) return null;
+    const n = Math.floor(Number(trimmed));
+    if (!Number.isFinite(n) || n < 1) return null;
+    return Math.min(2147483647, n);
+  };
+
   const handleSaveHfSettings = async () => {
     if (!project) return;
-    const p = await api.updateProjectSettings(project.id, hfRepoInput, hfSyncEnabled, projectPromptInput);
+    const seedVal = parseLockedSeedInput();
+    const p = await api.updateProjectSettings(project.id, hfRepoInput, hfSyncEnabled, projectPromptInput, seedVal);
     setProject(p);
+    setLockedSeedInput(p.locked_seed != null ? String(p.locked_seed) : '');
   };
 
   const handleSyncHfNow = async () => {
     if (!project) return;
     setSyncingHf(true);
     try {
-      await api.updateProjectSettings(project.id, hfRepoInput, hfSyncEnabled, projectPromptInput);
+      const seedVal = parseLockedSeedInput();
+      await api.updateProjectSettings(project.id, hfRepoInput, hfSyncEnabled, projectPromptInput, seedVal);
       const p = await api.syncProjectHf(project.id);
       setProject(p);
     } catch (e: any) {
@@ -2418,6 +2431,39 @@ export default function App() {
                   <div className="text-xs font-semibold uppercase tracking-wider text-zinc-400 flex items-center gap-1.5"><Sparkles className="w-3.5 h-3.5 text-violet-400" /> Project-Wide Prompt</div>
                   <textarea rows={14} className="w-full resize-y bg-zinc-950 border border-zinc-800 focus:border-violet-500 rounded p-3 text-sm leading-6" placeholder="Shared vibe, visual language, era, cinematography, wardrobe, or style direction for every shot..." value={projectPromptInput} onChange={(e) => setProjectPromptInput(e.target.value)} />
                   <p className="text-xs leading-5 text-zinc-500">Injected before every handwritten shot prompt and before H3 prompt refinement.</p>
+                  <div className="border-t border-zinc-800 pt-3 space-y-2">
+                    <div className="text-xs font-semibold uppercase tracking-wider text-zinc-400">Locked Project Seed</div>
+                    <p className="text-[11px] leading-4 text-zinc-500">
+                      Leave blank for random seeds per take/shot. Set a number to lock the exact same seed across every shot and take in this project.
+                    </p>
+                    <div className="flex gap-1.5">
+                      <input
+                        type="number"
+                        min={1}
+                        max={2147483647}
+                        className="flex-1 min-w-0 bg-zinc-950 border border-zinc-800 focus:border-violet-500 rounded px-2.5 py-1.5 text-xs font-mono"
+                        placeholder="Random (unlocked)"
+                        value={lockedSeedInput}
+                        onChange={(e) => setLockedSeedInput(e.target.value)}
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setLockedSeedInput(String(Math.floor(Math.random() * 2147483646) + 1))}
+                        className="px-2.5 py-1.5 rounded bg-zinc-800 hover:bg-zinc-700 text-xs shrink-0"
+                        title="Pick a random seed to lock"
+                      >
+                        Roll
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setLockedSeedInput('')}
+                        className="px-2.5 py-1.5 rounded bg-zinc-800 hover:bg-zinc-700 text-xs shrink-0"
+                        title="Clear to unlock (random)"
+                      >
+                        Clear
+                      </button>
+                    </div>
+                  </div>
                   <button onClick={handleSaveHfSettings} className="w-full py-2 rounded bg-violet-600 hover:bg-violet-500 text-sm font-medium">Save Project Direction</button>
                 </section>
 

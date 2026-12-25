@@ -122,7 +122,13 @@ export const api = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ name }),
     }),
-  updateProjectSettings: (projectId: string, hfSyncRepo: string, hfSyncEnabled: boolean, projectPrompt = '') =>
+  updateProjectSettings: (
+    projectId: string,
+    hfSyncRepo: string,
+    hfSyncEnabled: boolean,
+    projectPrompt = '',
+    lockedSeed?: number | null,
+  ) =>
     jsonFetch<Project>(`/api/projects/${projectId}/settings`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
@@ -130,6 +136,11 @@ export const api = {
         hf_sync_repo: hfSyncRepo,
         hf_sync_enabled: hfSyncEnabled,
         project_prompt: projectPrompt,
+        ...(lockedSeed === undefined
+          ? {}
+          : lockedSeed === null
+            ? { clear_locked_seed: true }
+            : { locked_seed: lockedSeed }),
       }),
     }),
   updateTakesPerRender: (projectId: string, takesPerRender: number) =>

@@ -871,6 +871,10 @@ def update_project_settings(project_id: str, req: UpdateProjectSettingsRequest):
         proj.takes_per_render = req.takes_per_render
     if req.project_prompt is not None:
         proj.project_prompt = req.project_prompt.strip()
+    if req.clear_locked_seed:
+        proj.locked_seed = None
+    elif req.locked_seed is not None:
+        proj.locked_seed = req.locked_seed
     return save_project(proj)
 
 
@@ -1241,7 +1245,12 @@ async def queue_shot_render(project_id: str, shot_id: str, req: RenderShotReques
     if not shot:
         raise HTTPException(status_code=404, detail="Shot not found")
 
-    base_seed = req.base_seed if req.base_seed is not None else random.randint(1, 2**31 - 1)
+    seed_is_locked = req.base_seed is None and proj.locked_seed is not None
+    base_seed = (
+        req.base_seed
+        if req.base_seed is not None
+        else (proj.locked_seed if proj.locked_seed is not None else random.randint(1, 2**31 - 1))
+    )
     is_yolo_shot = bool(shot.yolo_batch_id) or any(t.id.startswith("yolo-") for t in shot.takes)
     if is_yolo_shot:
         shot.takes.append(
@@ -1285,7 +1294,7 @@ async def queue_shot_render(project_id: str, shot_id: str, req: RenderShotReques
     new_takes = [
         TakeResult(
             id=f"take-{start_idx + i + 1}-{uuid.uuid4().hex[:6]}",
-            seed=base_seed + i * 1000,
+            seed=base_seed if seed_is_locked else base_seed + i * 1000,
             status="queued",
         )
         for i in range(n)
@@ -1363,7 +1372,13 @@ async def queue_yolo_run(project_id: str, req: YoloRunRequest):
             yolo_batch_id=batch_id,
             yolo_original_prompt=idea,
             yolo_auto_assemble=req.auto_assemble,
-            takes=[TakeResult(id=f"yolo-{uuid.uuid4().hex[:6]}", seed=random.randint(1, 2**31 - 1), status="queued")],
+            takes=[
+                TakeResult(
+                    id=f"yolo-{uuid.uuid4().hex[:6]}",
+                    seed=proj.locked_seed if proj.locked_seed is not None else random.randint(1, 2**31 - 1),
+                    status="queued",
+                )
+            ],
             status="rendering",
         )
         proj.shots.append(shot)

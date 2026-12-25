@@ -97,6 +97,7 @@ class Project(BaseModel):
     assembled_video_url: Optional[str] = None
     takes_per_render: int = Field(default=4, ge=1, le=8)
     project_prompt: str = ""
+    locked_seed: Optional[int] = Field(default=None, ge=1, le=2**31 - 1)
     hf_sync_repo: str = ""
     hf_sync_enabled: bool = False
     last_hf_sync_at: Optional[str] = None
@@ -113,6 +114,8 @@ class UpdateProjectSettingsRequest(BaseModel):
     hf_sync_enabled: Optional[bool] = None
     takes_per_render: Optional[int] = Field(default=None, ge=1, le=8)
     project_prompt: Optional[str] = None
+    locked_seed: Optional[int] = Field(default=None, ge=1, le=2**31 - 1)
+    clear_locked_seed: Optional[bool] = None
 
 
 class CreateShotRequest(BaseModel):

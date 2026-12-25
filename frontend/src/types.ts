@@ -94,6 +94,7 @@ export interface Project {
   assembled_video_url?: string;
   takes_per_render: number;
   project_prompt: string;
+  locked_seed?: number | null;
   hf_sync_repo: string;
   hf_sync_enabled: boolean;
   last_hf_sync_at?: string;
