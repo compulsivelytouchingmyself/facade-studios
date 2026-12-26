@@ -228,12 +228,19 @@ def find_node_bin() -> Path:
     npm_on_path = shutil.which("npm")
     if npm_on_path:
         candidates.append(Path(npm_on_path).resolve().parent)
-    for root in (Path("/opt/nvm/versions/node"), Path("/root/.nvm/versions/node")):
-        if root.is_dir():
-            candidates.extend(sorted(root.glob("*/bin"), reverse=True))
     for candidate in candidates:
         if (candidate / "node").is_file() and (candidate / "npm").exists():
             return candidate
+    for root in (Path("/opt/nvm/versions/node"), Path("/root/.nvm/versions/node")):
+        try:
+            if not root.is_dir():
+                continue
+            root_candidates = sorted(root.glob("*/bin"), reverse=True)
+        except OSError:
+            continue
+        for candidate in root_candidates:
+            if (candidate / "node").is_file() and (candidate / "npm").exists():
+                return candidate
     raise ManagerError("Node/npm were not found in PATH, NVM_BIN, /opt/nvm, or /root/.nvm.")
 
 
