@@ -97,6 +97,7 @@ export interface Project {
   takes_per_render: number;
   project_prompt: string;
   reference_scope?: 'shot' | 'project';
+  creative_model?: 'standard' | 'abliterated';
   locked_seed?: number | null;
   hf_sync_repo: string;
   hf_sync_enabled: boolean;

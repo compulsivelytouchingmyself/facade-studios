@@ -984,6 +984,8 @@ def update_project_settings(project_id: str, req: UpdateProjectSettingsRequest):
         proj.project_prompt = req.project_prompt.strip()
     if req.reference_scope is not None:
         proj.reference_scope = req.reference_scope
+    if req.creative_model is not None:
+        proj.creative_model = req.creative_model
     if req.clear_locked_seed:
         proj.locked_seed = None
     elif req.locked_seed is not None:
@@ -1445,6 +1447,68 @@ def update_shot(project_id: str, shot_id: str, updated: Shot):
             proj.shots[i] = updated
             return save_project(proj)
     raise HTTPException(status_code=404, detail="Shot not found")
+
+
+CREATIVE_MODELS = {
+    "standard": ("unsloth/gemma-3-4b-it-GGUF", "gemma-3-4b-it-Q4_K_M.gguf"),
+    "abliterated": ("bartowski/mlabonne_gemma-3-4b-it-abliterated-GGUF", "gemma-3-4b-it-abliterated-Q4_K_M.gguf"),
+}
+
+
+def _switch_creative_expander_model(mode: str) -> tuple[bool, bool]:
+    """Download the chosen Gemma 3 GGUF if missing, then swap Supervisor's h3-creative-expander model."""
+    repo, filename = CREATIVE_MODELS[mode]
+    rewriter_dir = Path(os.environ.get("H3_REWRITER_DIR", "/workspace/h3-rewriter")).expanduser()
+    model_dir = rewriter_dir / "models"
+    model_dir.mkdir(parents=True, exist_ok=True)
+    target_path = model_dir / filename
+    downloaded = False
+    if not target_path.is_file() or target_path.stat().st_size < 1024 * 1024:
+        from huggingface_hub import hf_hub_download
+
+        hf_hub_download(repo_id=repo, filename=filename, local_dir=str(model_dir))
+        downloaded = True
+
+    restarted = False
+    conf_path = Path("/etc/supervisor/conf.d/h3-prompt-rewriter.conf")
+    if conf_path.is_file() and shutil.which("supervisorctl"):
+        text = conf_path.read_text(encoding="utf-8")
+        # Swap only the h3-creative-expander --model path inside the conf file.
+        new_text = re.sub(
+            r"(\[program:h3-creative-expander\][\s\S]*?--model\s+)(\S+)",
+            lambda m: f"{m.group(1)}{target_path}",
+            text,
+            count=1,
+        )
+        if new_text != text:
+            conf_path.write_text(new_text, encoding="utf-8")
+            subprocess.run(["supervisorctl", "reread"], check=False, capture_output=True, timeout=30)
+            subprocess.run(["supervisorctl", "update"], check=False, capture_output=True, timeout=30)
+            subprocess.run(["supervisorctl", "restart", "h3-creative-expander"], check=False, capture_output=True, timeout=60)
+            restarted = True
+    return downloaded, restarted
+
+
+@app.post("/api/projects/{project_id}/creative-model")
+async def set_project_creative_model(project_id: str, payload: dict):
+    """Switch between standard Gemma 3 4B (default) and optional Gemma 3 4B Abliterated."""
+    mode = str(payload.get("mode") or "").strip().lower()
+    if mode not in CREATIVE_MODELS:
+        raise HTTPException(status_code=400, detail="mode must be 'standard' or 'abliterated'")
+    proj = load_project(project_id)
+    try:
+        downloaded, restarted = await asyncio.to_thread(_switch_creative_expander_model, mode)
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Failed to switch creative model: {exc}")
+    proj.creative_model = mode  # type: ignore[assignment]
+    saved = save_project(proj)
+    return {
+        "project": saved,
+        "mode": mode,
+        "filename": CREATIVE_MODELS[mode][1],
+        "downloaded": downloaded,
+        "restarted": restarted,
+    }
 
 
 @app.post("/api/prompt/creative-expand")

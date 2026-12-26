@@ -216,6 +216,16 @@ export const api = {
       body: JSON.stringify(shot),
     }),
 
+  setCreativeModel: (projectId: string, mode: 'standard' | 'abliterated') =>
+    jsonFetch<{ project: Project; mode: string; filename: string; downloaded: boolean; restarted: boolean }>(
+      `/api/projects/${projectId}/creative-model`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mode }),
+      },
+    ),
+
   creativeExpandPrompt: (payload: {
     project_id: string;
     shot_id?: string;

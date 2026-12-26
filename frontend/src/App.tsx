@@ -153,6 +153,8 @@ export default function App() {
   const [hfSyncEnabled, setHfSyncEnabled] = useState(false);
   const [projectPromptInput, setProjectPromptInput] = useState('');
   const [referenceScopeInput, setReferenceScopeInput] = useState<'shot' | 'project'>('shot');
+  const [creativeModelInput, setCreativeModelInput] = useState<'standard' | 'abliterated'>('standard');
+  const [switchingCreativeModel, setSwitchingCreativeModel] = useState(false);
   const [lockedSeedInput, setLockedSeedInput] = useState('');
   const [syncingHf, setSyncingHf] = useState(false);
   const [studioMode, setStudioMode] = useState<'normal' | 'yolo'>('normal');
@@ -253,6 +255,7 @@ export default function App() {
         setHfSyncEnabled(Boolean(p.hf_sync_enabled));
         setProjectPromptInput(p.project_prompt || '');
         setReferenceScopeInput(p.reference_scope || 'shot');
+        setCreativeModelInput(p.creative_model || 'standard');
         setLockedSeedInput(p.locked_seed != null ? String(p.locked_seed) : '');
         if (!activeShotId && p.shots.length > 0) {
           const restoredShot = savedShotId ? p.shots.find((s) => s.id === savedShotId) : undefined;
@@ -2618,6 +2621,39 @@ export default function App() {
                       <option value="shot">Per-Shot (choose references for each shot)</option>
                       <option value="project">Project-Wide (share references across all shots)</option>
                     </select>
+                  </div>
+                  <div className="border-t border-zinc-800 pt-3 space-y-2">
+                    <div className="text-xs font-semibold uppercase tracking-wider text-zinc-400">Creative Expander Model</div>
+                    <p className="text-[11px] leading-4 text-zinc-500">
+                      Select the Gemma 3 4B model used by Creative Expand. Switching to Abliterated downloads it once (~2.5 GB) and swaps the :8002 worker.
+                    </p>
+                    <select
+                      disabled={switchingCreativeModel}
+                      className="w-full bg-zinc-950 border border-zinc-800 focus:border-violet-500 rounded px-2.5 py-2 text-xs disabled:opacity-50"
+                      value={creativeModelInput}
+                      onChange={async (e) => {
+                        const mode = e.target.value as 'standard' | 'abliterated';
+                        setCreativeModelInput(mode);
+                        if (!project) return;
+                        setSwitchingCreativeModel(true);
+                        try {
+                          setErrorMsg(null);
+                          const res = await api.setCreativeModel(project.id, mode);
+                          setProject(res.project);
+                        } catch (err: any) {
+                          setErrorMsg(`Failed to switch creative model: ${err.message}`);
+                          setCreativeModelInput(project.creative_model || 'standard');
+                        } finally {
+                          setSwitchingCreativeModel(false);
+                        }
+                      }}
+                    >
+                      <option value="standard">Gemma 3 4B (Standard — Default)</option>
+                      <option value="abliterated">Gemma 3 4B Abliterated</option>
+                    </select>
+                    {switchingCreativeModel && (
+                      <p className="text-[11px] text-sky-300">Switching model (downloading if not cached)…</p>
+                    )}
                   </div>
                   <div className="border-t border-zinc-800 pt-3 space-y-2">
                     <div className="text-xs font-semibold uppercase tracking-wider text-zinc-400">Locked Project Seed</div>

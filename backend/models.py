@@ -100,6 +100,7 @@ class Project(BaseModel):
     takes_per_render: int = Field(default=4, ge=1, le=8)
     project_prompt: str = ""
     reference_scope: Literal["shot", "project"] = "shot"
+    creative_model: Literal["standard", "abliterated"] = "standard"
     locked_seed: Optional[int] = Field(default=None, ge=1, le=2**31 - 1)
     hf_sync_repo: str = ""
     hf_sync_enabled: bool = False
@@ -119,6 +120,7 @@ class UpdateProjectSettingsRequest(BaseModel):
     takes_per_render: Optional[int] = Field(default=None, ge=1, le=8)
     project_prompt: Optional[str] = None
     reference_scope: Optional[Literal["shot", "project"]] = None
+    creative_model: Optional[Literal["standard", "abliterated"]] = None
     locked_seed: Optional[int] = Field(default=None, ge=1, le=2**31 - 1)
     clear_locked_seed: Optional[bool] = None
 
