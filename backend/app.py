@@ -1606,6 +1606,29 @@ CREATIVE_BASE_URL = os.environ.get("H3_CREATIVE_LLM_BASE_URL", "http://127.0.0.1
 _creative_launch_lock = threading.Lock()
 
 
+def _find_llama_server(rewriter_dir: Path) -> Path:
+    """Locate the installed llama-server binary across env override, runtime archive, and PATH."""
+    candidates: list[Path] = []
+    env_bin = (os.environ.get("H3_LLAMA_SERVER") or "").strip()
+    if env_bin:
+        candidates.append(Path(env_bin).expanduser())
+    candidates.append(rewriter_dir / "llama-server")
+    # Installer extracts llama.cpp to <rewriter_dir>/runtime/<release>/llama-<release>/llama-server
+    candidates.extend(sorted(rewriter_dir.glob("runtime/*/llama-*/llama-server"), reverse=True))
+    candidates.extend(sorted(rewriter_dir.glob("runtime/*/llama-server"), reverse=True))
+    which_bin = shutil.which("llama-server")
+    if which_bin:
+        candidates.append(Path(which_bin))
+
+    for cand in candidates:
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return cand
+    raise FileNotFoundError(
+        f"llama-server executable not found. Checked H3_LLAMA_SERVER, {rewriter_dir}/llama-server, "
+        f"{rewriter_dir}/runtime/*/llama-*/llama-server, and PATH. Re-run deploy/remote_setup_gb10.sh."
+    )
+
+
 def _switch_creative_expander_model(mode: str) -> tuple[bool, bool]:
     """Download the chosen Gemma 3 GGUF and start/restart the selected server."""
     repo, filename = CREATIVE_MODELS[mode]
@@ -1620,26 +1643,35 @@ def _switch_creative_expander_model(mode: str) -> tuple[bool, bool]:
         hf_hub_download(repo_id=repo, filename=filename, local_dir=str(model_dir))
         downloaded = True
 
+    port = str(urlparse(CREATIVE_BASE_URL).port or 8012)
     restarted = False
     conf_path = Path("/etc/supervisor/conf.d/h3-prompt-rewriter.conf")
     managed = os.environ.get("H3_CREATIVE_MANAGED", "").strip().lower() in {"1", "true", "yes"}
-    if not managed and conf_path.is_file() and shutil.which("supervisorctl"):
-        text = conf_path.read_text(encoding="utf-8")
-        # Swap only the h3-creative-expander --model path inside the conf file.
+    conf_text = conf_path.read_text(encoding="utf-8") if conf_path.is_file() else ""
+    has_supervisor_program = "[program:h3-creative-expander]" in conf_text
+    if not managed and has_supervisor_program and shutil.which("supervisorctl"):
         new_text = re.sub(
             r"(\[program:h3-creative-expander\][\s\S]*?--model\s+)(\S+)",
             lambda m: f"{m.group(1)}{target_path}",
-            text,
+            conf_text,
             count=1,
         )
-        if new_text != text:
+        new_text = re.sub(
+            r"(\[program:h3-creative-expander\][\s\S]*?--port\s+)(\d+)",
+            lambda m: f"{m.group(1)}{port}",
+            new_text,
+            count=1,
+        )
+        if new_text != conf_text:
             conf_path.write_text(new_text, encoding="utf-8")
             subprocess.run(["supervisorctl", "reread"], check=False, capture_output=True, timeout=30)
             subprocess.run(["supervisorctl", "update"], check=False, capture_output=True, timeout=30)
             subprocess.run(["supervisorctl", "restart", "h3-creative-expander"], check=False, capture_output=True, timeout=60)
             restarted = True
         else:
-            subprocess.run(["supervisorctl", "start", "h3-creative-expander"], check=False, capture_output=True, timeout=60)
+            res = subprocess.run(["supervisorctl", "start", "h3-creative-expander"], check=False, capture_output=True, text=True, timeout=60)
+            if res.returncode != 0:
+                subprocess.run(["supervisorctl", "restart", "h3-creative-expander"], check=False, capture_output=True, timeout=60)
             restarted = True
     else:
         with _creative_launch_lock:
@@ -1651,18 +1683,29 @@ def _switch_creative_expander_model(mode: str) -> tuple[bool, bool]:
                     time.sleep(0.5)
                 except (ValueError, ProcessLookupError, PermissionError, OSError):
                     pass
-            llama_server = os.environ.get("H3_LLAMA_SERVER", str(rewriter_dir / "llama-server"))
-            port = str(urlparse(CREATIVE_BASE_URL).port or 8012)
+            llama_server = _find_llama_server(rewriter_dir)
             command = [
-                llama_server, "--model", str(target_path),
+                str(llama_server), "--model", str(target_path),
                 "--host", "127.0.0.1", "--port", port,
                 "--alias", "gemma-3-4b-creative", "--ctx-size", "4096",
                 "--parallel", "1", "--gpu-layers", "all", "--flash-attn", "on",
             ]
+            env = os.environ.copy()
+            existing_ld = env.get("LD_LIBRARY_PATH", "")
+            cuda_ld = f"{llama_server.parent}:/usr/local/cuda/lib64"
+            env["LD_LIBRARY_PATH"] = f"{cuda_ld}:{existing_ld}" if existing_ld else cuda_ld
+            env.setdefault("CUDA_VISIBLE_DEVICES", "0")
             log_dir = Path(os.environ.get("FACADE_WORKSPACE", "/workspace/facade")) / "logs"
             log_dir.mkdir(parents=True, exist_ok=True)
-            log = (log_dir / "creative-expander.log").open("ab")
-            proc = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+            with (log_dir / "creative-expander.log").open("ab") as log:
+                proc = subprocess.Popen(
+                    command,
+                    cwd=str(llama_server.parent),
+                    env=env,
+                    stdout=log,
+                    stderr=subprocess.STDOUT,
+                    start_new_session=True,
+                )
             pid_path.parent.mkdir(parents=True, exist_ok=True)
             pid_path.write_text(str(proc.pid), encoding="utf-8")
             restarted = True
