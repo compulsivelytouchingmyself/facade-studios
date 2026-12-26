@@ -2,6 +2,13 @@ name: Publish Containers
 
 on:
   workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "backend/**"
+      - "frontend/**"
+      - "container/**"
+      - ".github/workflows/publish-container.yml"
 
 permissions:
   contents: read
