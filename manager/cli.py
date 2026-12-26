@@ -50,13 +50,21 @@ def command_text(command: Iterable[str]) -> str:
     return " ".join(str(part) for part in command)
 
 
-def run(command: list[str], *, cwd: Path = ROOT, check: bool = True, capture: bool = False) -> subprocess.CompletedProcess[str]:
+def run(
+    command: list[str],
+    *,
+    cwd: Path = ROOT,
+    check: bool = True,
+    capture: bool = False,
+    env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
     announce("exec", f"{cwd}$ {command_text(command)}")
     return subprocess.run(
         command,
         cwd=cwd,
         check=check,
         text=True,
+        env=env,
         stdout=subprocess.PIPE if capture else None,
         stderr=subprocess.STDOUT if capture else None,
     )
@@ -211,13 +219,35 @@ def stop_services() -> RunningState:
     return state
 
 
+def find_node_bin() -> Path:
+    """Find Node/npm even when a non-login Vast SSH shell omits NVM from PATH."""
+    candidates: list[Path] = []
+    nvm_bin = (os.environ.get("NVM_BIN") or "").strip()
+    if nvm_bin:
+        candidates.append(Path(nvm_bin).expanduser())
+    npm_on_path = shutil.which("npm")
+    if npm_on_path:
+        candidates.append(Path(npm_on_path).resolve().parent)
+    for root in (Path("/opt/nvm/versions/node"), Path("/root/.nvm/versions/node")):
+        if root.is_dir():
+            candidates.extend(sorted(root.glob("*/bin"), reverse=True))
+    for candidate in candidates:
+        if (candidate / "node").is_file() and (candidate / "npm").exists():
+            return candidate
+    raise ManagerError("Node/npm were not found in PATH, NVM_BIN, /opt/nvm, or /root/.nvm.")
+
+
 def install_and_build() -> None:
     announce("backend", "Refreshing Python backend dependencies in the current environment.")
     run([sys.executable, "-m", "pip", "install", "-r", str(BACKEND_DIR / "requirements.txt")])
     announce("frontend", "Installing JavaScript dependencies from GitHub checkout.")
-    run(["npm", "install", "--no-audit", "--no-fund"], cwd=FRONTEND_DIR)
+    node_bin = find_node_bin()
+    node_env = os.environ.copy()
+    node_env["PATH"] = f"{node_bin}{os.pathsep}{node_env.get('PATH', '')}"
+    npm = str(node_bin / "npm")
+    run([npm, "install", "--no-audit", "--no-fund"], cwd=FRONTEND_DIR, env=node_env)
     announce("frontend", "Building the production React interface.")
-    run(["npm", "run", "build"], cwd=FRONTEND_DIR)
+    run([npm, "run", "build"], cwd=FRONTEND_DIR, env=node_env)
 
 
 def reconcile_supervisor_config(conf_dir: Path = SUPERVISOR_CONF_DIR) -> list[Path]:

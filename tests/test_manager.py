@@ -1,4 +1,5 @@
 import unittest
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -20,6 +21,21 @@ class ManagerTests(unittest.TestCase):
 
     def test_command_text_is_verbose_and_copyable(self):
         self.assertEqual(cli.command_text(["git", "merge", "--ff-only", "origin/main"]), "git merge --ff-only origin/main")
+
+    def test_find_node_bin_uses_nvm_bin_when_non_login_path_has_no_npm(self):
+        with TemporaryDirectory() as temporary:
+            node_bin = Path(temporary)
+            (node_bin / "node").write_text("node", encoding="utf-8")
+            (node_bin / "npm").write_text("npm", encoding="utf-8")
+            previous = os.environ.get("NVM_BIN")
+            os.environ["NVM_BIN"] = str(node_bin)
+            try:
+                self.assertEqual(cli.find_node_bin(), node_bin)
+            finally:
+                if previous is None:
+                    os.environ.pop("NVM_BIN", None)
+                else:
+                    os.environ["NVM_BIN"] = previous
 
     def test_reconcile_supervisor_config_migrates_both_creative_port_references(self):
         with TemporaryDirectory() as temporary:
