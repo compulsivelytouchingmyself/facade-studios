@@ -11,6 +11,9 @@ permissions:
 jobs:
   backend-tests:
     runs-on: ubuntu-24.04
+    env:
+      H3_DATA_ROOT: ${{ runner.temp }}/h3.user.data
+      H3_LORA_DIR: ${{ runner.temp }}/h3.user.data/lora
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
