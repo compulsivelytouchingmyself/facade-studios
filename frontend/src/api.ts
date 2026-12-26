@@ -420,6 +420,13 @@ export const api = {
       }),
     }),
 
+  refreshLoras: () =>
+    jsonFetch<{
+      lora_catalog: Array<{ common_name: string; filename: string; mandatory_keywords: string; default_strength: number }>;
+      lora_catalog_path: string;
+      count: number;
+    }>('/api/loras/refresh', { method: 'POST' }),
+
   updateLoraCatalog: (filename: string, commonName: string, mandatoryKeywords: string, defaultStrength = 1.0) =>
     jsonFetch<{ status: string; filename: string; common_name: string; mandatory_keywords: string; default_strength: number }>('/api/loras/catalog', {
       method: 'PATCH',

@@ -121,20 +121,31 @@ def _derived_common_name(filename: str, used: set[str]) -> str:
     return candidate
 
 
+def _strip_h3_prefix(filename: str) -> str:
+    clean = filename.replace("\\", "/").lstrip("/")
+    return clean[len("h3_studio/"):] if clean.startswith("h3_studio/") else clean
+
+
 def sync_catalog(path: Path, loras_root: Path) -> list[CatalogEntry]:
-    """Add safe, blank-keyword names for pre-catalog files without deleting user entries."""
+    """Add safe, blank-keyword names for every .safetensors file without duplicating or deleting entries."""
     entries = read_catalog(path)
-    known_files = {entry.filename.casefold() for entry in entries}
+    known_files: set[str] = set()
+    for entry in entries:
+        known_files.add(entry.filename.casefold())
+        known_files.add(_strip_h3_prefix(entry.filename).casefold())
     used = {entry.common_name.casefold() for entry in entries}
     changed = False
     if loras_root.is_dir():
-        for file_path in sorted(loras_root.rglob("*.safetensors")):
+        for file_path in sorted(loras_root.rglob("*")):
+            if not file_path.is_file() or file_path.suffix.lower() != ".safetensors":
+                continue
             filename = file_path.relative_to(loras_root).as_posix()
-            if filename.casefold() in known_files:
+            if filename.casefold() in known_files or _strip_h3_prefix(filename).casefold() in known_files:
                 continue
             common_name = _derived_common_name(filename, used)
             entries.append(CatalogEntry(common_name, filename, ""))
             known_files.add(filename.casefold())
+            known_files.add(_strip_h3_prefix(filename).casefold())
             used.add(common_name.casefold())
             changed = True
     if changed or not path.is_file():

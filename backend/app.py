@@ -2841,6 +2841,25 @@ async def download_lora(req: DownloadLoraRequest):
     }
 
 
+@app.post("/api/loras/refresh")
+def refresh_lora_catalog():
+    """Rescan the unified LoRA directory and add any uncataloged .safetensors files to LORA_CATALOG.md."""
+    entries = _catalog_entries()
+    return {
+        "lora_catalog": [
+            {
+                "common_name": entry.common_name,
+                "filename": entry.filename,
+                "mandatory_keywords": entry.mandatory_keywords,
+                "default_strength": entry.default_strength,
+            }
+            for entry in entries
+        ],
+        "lora_catalog_path": str(LORA_CATALOG_PATH),
+        "count": len(entries),
+    }
+
+
 @app.patch("/api/loras/catalog")
 def update_lora_catalog(req: UpdateLoraCatalogRequest):
     """Edit human-facing LoRA metadata without renaming or moving its weights."""
