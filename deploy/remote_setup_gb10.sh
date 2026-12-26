@@ -34,21 +34,25 @@ if ! command -v nvcc >/dev/null 2>&1; then
     || echo "[facade] WARNING: Could not auto-install cuda-toolkit; llama-server may fall back to CPU."
 fi
 
-# Detect CUDA major version (default 13 on arm64, 12 on x64 if undetectable)
+# Detect CUDA major version from the HOST DRIVER (nvidia-smi) first so llama.cpp PTX
+# never exceeds what the driver can execute (apt cuda-toolkit may be newer than the driver).
 CUDA_MAJOR=""
-if command -v nvcc >/dev/null 2>&1; then
-  CUDA_MAJOR="$(nvcc --version | sed -n 's/.*release \([0-9]*\)\..*/\1/p' | head -n1)"
-fi
-if [[ -z "$CUDA_MAJOR" ]] && command -v nvidia-smi >/dev/null 2>&1; then
+if command -v nvidia-smi >/dev/null 2>&1; then
   CUDA_MAJOR="$(nvidia-smi | sed -n 's/.*CUDA Version: \([0-9]*\)\..*/\1/p' | head -n1)"
 fi
-if [[ "$LLAMA_ARCH" == "arm64" ]]; then
+if [[ -z "$CUDA_MAJOR" ]] && command -v nvcc >/dev/null 2>&1; then
+  CUDA_MAJOR="$(nvcc --version | sed -n 's/.*release \([0-9]*\)\..*/\1/p' | head -n1)"
+fi
+if [[ "${CUDA_MAJOR:-0}" -ge 13 ]]; then
   LLAMA_CUDA="13.5"
-elif [[ "${CUDA_MAJOR:-0}" -ge 13 ]]; then
+elif [[ "${CUDA_MAJOR:-0}" -ge 12 ]]; then
+  LLAMA_CUDA="12.8"
+elif [[ "$LLAMA_ARCH" == "arm64" ]]; then
   LLAMA_CUDA="13.5"
 else
   LLAMA_CUDA="12.8"
 fi
+echo "[facade] Host driver CUDA major=${CUDA_MAJOR:-unknown}; selecting llama.cpp cuda-${LLAMA_CUDA}-${LLAMA_ARCH}"
 
 GPU_NAME="$(nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | head -n1 || echo 'CUDA GPU')"
 GPU_CAP="$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | head -n1 || echo '10.0')"
