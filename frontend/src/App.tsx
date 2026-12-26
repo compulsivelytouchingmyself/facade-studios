@@ -132,6 +132,7 @@ export default function App() {
   const [newProjName, setNewProjName] = useState('');
   const [ideaInput, setIdeaInput] = useState('');
   const [rewriting, setRewriting] = useState(false);
+  const [expandingCreative, setExpandingCreative] = useState(false);
   const [saving, setSaving] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [assetRole, setAssetRole] = useState('');
@@ -444,6 +445,45 @@ export default function App() {
       setProject(p);
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleCreativeExpand = async () => {
+    const promptIdea = (ideaInput || activeShot?.user_prompt || '').trim();
+    if (!project || !activeShot || !promptIdea) {
+      setErrorMsg('Enter a short shot idea before clicking Creative Expand.');
+      return;
+    }
+    setExpandingCreative(true);
+    try {
+      setErrorMsg(null);
+      const assetMap = new Map(project.assets.map((a) => [a.id, a]));
+      const picRoles = activeShot.picture_asset_ids.map((id) => assetMap.get(id)?.role || assetMap.get(id)?.name || 'Subject');
+      const vidRoles = (activeShot.video_asset_ids || []).map((id) => assetMap.get(id)?.role || assetMap.get(id)?.name || 'Video ref');
+      const audRoles = [
+        ...(activeShot.use_album_slice && project.album_filename ? [`Album slice (${formatTime(activeShot.start_sec)}–${formatTime(activeShot.start_sec + activeShot.duration_sec)})`] : []),
+        ...activeShot.audio_asset_ids.map((id) => assetMap.get(id)?.role || assetMap.get(id)?.name || 'Audio ref'),
+      ];
+      const res = await api.creativeExpandPrompt({
+        project_id: project.id,
+        shot_id: activeShot.id,
+        idea: promptIdea,
+        duration_sec: activeShot.duration_sec,
+        aspect_ratio: activeShot.aspect_ratio,
+        mode: activeShot.mode,
+        picture_roles: picRoles,
+        video_roles: vidRoles,
+        audio_roles: audRoles,
+        lora_names: activeShot.loras.filter((l) => l.enabled).map((l) => loraCommonNameForFile(l.name)),
+        max_tokens: 220,
+      });
+      setIdeaInput(res.expanded_prompt);
+      const updated = { ...activeShot, user_prompt: res.expanded_prompt };
+      await saveActiveShot(updated);
+    } catch (e: any) {
+      setErrorMsg(`Creative expand failed: ${e.message}`);
+    } finally {
+      setExpandingCreative(false);
     }
   };
 
@@ -1704,13 +1744,24 @@ export default function App() {
                         updateActiveShot({ user_prompt: e.target.value });
                       }}
                     />
-                    <button
-                      onClick={handleRewritePrompt}
-                      disabled={rewriting}
-                      className="px-3 py-1.5 rounded bg-indigo-600 hover:bg-indigo-500 text-xs font-medium flex items-center gap-1.5"
-                    >
-                      <Wand2 className="w-3.5 h-3.5" /> {rewriting ? 'Upscaling prompt…' : 'Upscale with H3 Prompt AI'}
-                    </button>
+                    <div className="flex flex-col gap-2 shrink-0">
+                      <button
+                        onClick={handleCreativeExpand}
+                        disabled={expandingCreative || rewriting}
+                        className="px-3 py-1.5 rounded bg-emerald-600/85 hover:bg-emerald-500 disabled:opacity-40 text-xs font-medium flex items-center justify-center gap-1.5"
+                        title="Uses Gemma 3 4B (capped at 220 tokens) with project direction & previous shot context to add creative detail"
+                      >
+                        <Sparkles className="w-3.5 h-3.5" /> {expandingCreative ? 'Expanding…' : 'Creative Expand'}
+                      </button>
+                      <button
+                        onClick={handleRewritePrompt}
+                        disabled={rewriting || expandingCreative}
+                        className="px-3 py-1.5 rounded bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 text-xs font-medium flex items-center justify-center gap-1.5"
+                        title="Formats the shot prompt into H3's structured Ref2VA sections"
+                      >
+                        <Wand2 className="w-3.5 h-3.5" /> {rewriting ? 'Upscaling prompt…' : 'Upscale with H3 Prompt AI'}
+                      </button>
+                    </div>
                   </div>
 
                   <label className="block space-y-1 text-xs">

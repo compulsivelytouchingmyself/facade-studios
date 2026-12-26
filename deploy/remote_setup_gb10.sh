@@ -238,6 +238,15 @@ for filename in files:
         continue
     print(f"  [download] {repo} -> {filename}")
     hf_hub_download(repo_id=repo, filename=filename, local_dir=target)
+
+creative_repo = "unsloth/gemma-3-4b-it-GGUF"
+creative_file = "gemma-3-4b-it-Q4_K_M.gguf"
+creative_dest = target / creative_file
+if creative_dest.is_file() and creative_dest.stat().st_size > 1024 * 1024:
+    print(f"  [cached] {creative_dest}")
+else:
+    print(f"  [download] {creative_repo} -> {creative_file}")
+    hf_hub_download(repo_id=creative_repo, filename=creative_file, local_dir=target)
 PY
 
 # 5. Build React TypeScript frontend via nvm
@@ -302,7 +311,7 @@ autostart=true
 autorestart=true
 stdout_logfile=/workspace/logs/h3-studio.log
 stderr_logfile=/workspace/logs/h3-studio.err.log
-environment=PYTHONUNBUFFERED="1",H3_COMFY_DIR="$COMFY_DIR",H3_DATA_ROOT="$DATA_ROOT",H3_LORA_DIR="$LORA_DIR",H3_COMFY_URL="http://127.0.0.1:8188",H3_COMFY_URLS="$COMFY_URLS",H3_LLM_BASE_URL="http://127.0.0.1:8001/v1",H3_LLM_MODEL="h3-ref2va-rewriter",H3_TEXT_ENCODER="$H3_TEXT_ENCODER"
+environment=PYTHONUNBUFFERED="1",H3_COMFY_DIR="$COMFY_DIR",H3_DATA_ROOT="$DATA_ROOT",H3_LORA_DIR="$LORA_DIR",H3_COMFY_URL="http://127.0.0.1:8188",H3_COMFY_URLS="$COMFY_URLS",H3_LLM_BASE_URL="http://127.0.0.1:8001/v1",H3_LLM_MODEL="h3-ref2va-rewriter",H3_CREATIVE_LLM_BASE_URL="http://127.0.0.1:8002/v1",H3_CREATIVE_LLM_MODEL="gemma-3-4b-creative",H3_TEXT_ENCODER="$H3_TEXT_ENCODER"
 EOF
 
 cat > /etc/supervisor/conf.d/h3-prompt-rewriter.conf <<EOF
@@ -318,6 +327,18 @@ stopwaitsecs=30
 stdout_logfile=/workspace/logs/h3-prompt-rewriter.log
 stderr_logfile=/workspace/logs/h3-prompt-rewriter.err.log
 environment=LD_LIBRARY_PATH="$LLAMA_DIR:/usr/local/cuda/lib64",CUDA_VISIBLE_DEVICES="0"
+[program:h3-creative-expander]
+directory=$LLAMA_DIR
+command=$LLAMA_DIR/llama-server --model $MODEL_DIR/gemma-3-4b-it-Q4_K_M.gguf --host 127.0.0.1 --port 8002 --alias gemma-3-4b-creative --ctx-size 4096 --parallel 1 --gpu-layers all --flash-attn on
+autostart=true
+autorestart=unexpected
+startsecs=5
+startretries=3
+stopsignal=TERM
+stopwaitsecs=30
+stdout_logfile=/workspace/logs/h3-creative-expander.log
+stderr_logfile=/workspace/logs/h3-creative-expander.err.log
+environment=LD_LIBRARY_PATH="$LLAMA_DIR:/usr/local/cuda/lib64",CUDA_VISIBLE_DEVICES="0"
 EOF
 
 if ! supervisorctl status >/dev/null 2>&1; then
@@ -327,6 +348,6 @@ fi
 supervisorctl reread
 supervisorctl update
 # shellcheck disable=SC2086
-supervisorctl restart h3-prompt-rewriter${COMFY_PROGRAMS} h3-studio || supervisorctl start h3-prompt-rewriter${COMFY_PROGRAMS} h3-studio
+supervisorctl restart h3-prompt-rewriter h3-creative-expander${COMFY_PROGRAMS} h3-studio || supervisorctl start h3-prompt-rewriter h3-creative-expander${COMFY_PROGRAMS} h3-studio
 
 echo "[facade] Facade Studios is live on port 7860."

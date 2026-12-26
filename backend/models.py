@@ -144,6 +144,21 @@ class ApproveTakeRequest(BaseModel):
     take_id: str
 
 
+class CreativeExpandRequest(BaseModel):
+    project_id: Optional[str] = None
+    shot_id: Optional[str] = None
+    idea: str
+    previous_prompt: str = ""
+    duration_sec: float = 12.0
+    aspect_ratio: str = "16:9 (Widescreen)"
+    mode: Literal["cut", "continue"] = "cut"
+    picture_roles: list[str] = Field(default_factory=list)
+    audio_roles: list[str] = Field(default_factory=list)
+    video_roles: list[str] = Field(default_factory=list)
+    lora_names: list[str] = Field(default_factory=list)
+    max_tokens: int = Field(default=220, ge=64, le=512)
+
+
 class RewritePromptRequest(BaseModel):
     project_id: Optional[str] = None
     idea: str

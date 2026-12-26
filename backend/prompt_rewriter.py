@@ -289,3 +289,69 @@ async def rewrite_prompt(
         audio_roles=audio_roles,
     )
     return sections, compile_sections_to_prompt(sections), "structured_template"
+
+
+CREATIVE_EXPAND_SYSTEM_PROMPT = """You are a concise, visual film director expanding a brief shot idea into a vivid, camera-ready paragraph for a video model.
+Rules:
+- Output ONLY one tight cinematic paragraph (roughly 80 to 130 words). No markdown headers, no bullet points, no quotes around the whole response, no meta-commentary.
+- Add concrete visual texture, lighting, atmosphere, subject blocking, micro-actions, lens feel, and camera movement.
+- Preserve any exact spoken words, lyrics, or on-screen text from the user's request verbatim—never invent extra dialogue or text.
+- If a previous shot prompt is provided, maintain visual and narrative continuity (especially for seamless continuations).
+- Never output section labels like "Subject Definitions:" or "Detailed Description:"—that formatting happens in the next stage."""
+
+
+async def creative_expand_prompt(
+    idea: str,
+    project_prompt: str = "",
+    previous_prompt: str = "",
+    duration_sec: float = 12.0,
+    aspect_ratio: str = "16:9 (Widescreen)",
+    mode: str = "cut",
+    picture_roles: list[str] | None = None,
+    audio_roles: list[str] | None = None,
+    video_roles: list[str] | None = None,
+    lora_names: list[str] | None = None,
+    max_tokens: int = 220,
+    llm_base_url: str | None = None,
+    llm_model: str | None = None,
+) -> str:
+    """Use a small Gemma 3 model to add concise creative detail before H3 structural formatting."""
+    base_url = (llm_base_url or os.environ.get("H3_CREATIVE_LLM_BASE_URL") or "http://127.0.0.1:8002/v1").rstrip("/")
+    model = llm_model or os.environ.get("H3_CREATIVE_LLM_MODEL") or "gemma-3-4b-creative"
+    clamped_tokens = max(64, min(512, int(max_tokens)))
+
+    context_lines = [
+        f"Duration: {duration_sec:.1f}s | Aspect: {aspect_ratio} | Mode: {'seamless continuation from previous shot' if mode == 'continue' else 'fresh cut'}",
+    ]
+    if project_prompt.strip():
+        context_lines.append(f"Project-wide direction: {project_prompt.strip()}")
+    if previous_prompt.strip():
+        context_lines.append(f"Previous shot context: {previous_prompt.strip()[:600]}")
+    if picture_roles:
+        context_lines.append(f"Picture references: {', '.join(picture_roles)}")
+    if video_roles:
+        context_lines.append(f"Video references: {', '.join(video_roles)}")
+    if audio_roles:
+        context_lines.append(f"Audio references: {', '.join(audio_roles)}")
+    if lora_names:
+        context_lines.append(f"Active style/LoRA cues: {', '.join(lora_names)}")
+    context_lines.append(f"Shot idea to expand: {idea.strip()}")
+
+    async with httpx.AsyncClient(timeout=60.0) as client:
+        resp = await client.post(
+            f"{base_url}/chat/completions",
+            json={
+                "model": model,
+                "messages": [
+                    {"role": "system", "content": CREATIVE_EXPAND_SYSTEM_PROMPT},
+                    {"role": "user", "content": "\n".join(context_lines)},
+                ],
+                "temperature": 0.7,
+                "max_tokens": clamped_tokens,
+            },
+        )
+        resp.raise_for_status()
+        text = _clean_model_output(resp.json()["choices"][0]["message"]["content"].strip())
+        if not text:
+            raise RuntimeError("Creative expander returned an empty response.")
+        return text

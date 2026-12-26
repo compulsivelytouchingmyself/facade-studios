@@ -48,6 +48,7 @@ from models import (
     AutoSliceRequest,
     CreateProjectRequest,
     CreateShotRequest,
+    CreativeExpandRequest,
     DownloadLoraRequest,
     LoraConfig,
     Project,
@@ -70,7 +71,7 @@ from lora_catalog import (
     upsert_catalog_entry,
     validate_common_name,
 )
-from prompt_rewriter import compile_sections_to_prompt, enforce_exclusive_audio, rewrite_prompt
+from prompt_rewriter import compile_sections_to_prompt, creative_expand_prompt, enforce_exclusive_audio, rewrite_prompt
 
 
 DATA_ROOT = Path(os.environ.get("H3_DATA_ROOT", "/workspace/h3.user.data")).expanduser()
@@ -1336,6 +1337,42 @@ def update_shot(project_id: str, shot_id: str, updated: Shot):
             proj.shots[i] = updated
             return save_project(proj)
     raise HTTPException(status_code=404, detail="Shot not found")
+
+
+@app.post("/api/prompt/creative-expand")
+async def api_creative_expand_prompt(req: CreativeExpandRequest):
+    """Expand a brief shot idea with Gemma 3 (token-capped) before H3 structural formatting."""
+    if not req.idea.strip():
+        raise HTTPException(status_code=400, detail="Enter a shot idea first.")
+    project_prompt = ""
+    previous_prompt = req.previous_prompt.strip()
+    if req.project_id:
+        project = load_project(req.project_id)
+        project_prompt = project.project_prompt.strip()
+        if not previous_prompt and req.shot_id and project.shots:
+            ordered = sorted(project.shots, key=lambda s: s.index)
+            for idx, s in enumerate(ordered):
+                if s.id == req.shot_id and idx > 0:
+                    prev = ordered[idx - 1]
+                    previous_prompt = (prev.user_prompt or prev.yolo_original_prompt or prev.raw_prompt or "").strip()
+                    break
+    try:
+        expanded = await creative_expand_prompt(
+            idea=req.idea,
+            project_prompt=project_prompt,
+            previous_prompt=previous_prompt,
+            duration_sec=req.duration_sec,
+            aspect_ratio=req.aspect_ratio,
+            mode=req.mode,
+            picture_roles=req.picture_roles,
+            audio_roles=req.audio_roles,
+            video_roles=req.video_roles,
+            lora_names=req.lora_names,
+            max_tokens=req.max_tokens,
+        )
+        return {"expanded_prompt": expanded, "source": "gemma3", "max_tokens": req.max_tokens}
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Creative expander unavailable (port 8002): {exc}")
 
 
 @app.post("/api/prompt/rewrite")

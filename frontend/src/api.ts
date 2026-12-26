@@ -211,6 +211,26 @@ export const api = {
       body: JSON.stringify(shot),
     }),
 
+  creativeExpandPrompt: (payload: {
+    project_id: string;
+    shot_id?: string;
+    idea: string;
+    previous_prompt?: string;
+    duration_sec: number;
+    aspect_ratio: string;
+    mode: 'cut' | 'continue';
+    picture_roles: string[];
+    audio_roles: string[];
+    video_roles: string[];
+    lora_names: string[];
+    max_tokens?: number;
+  }) =>
+    jsonFetch<{ expanded_prompt: string; source: string; max_tokens: number }>('/api/prompt/creative-expand', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+
   rewritePrompt: (payload: {
     project_id: string;
     idea: string;
