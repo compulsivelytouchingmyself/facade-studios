@@ -1816,7 +1816,7 @@ export default function App() {
                         </div>
                         {take.video_url ? (
                           <TakeVideoPlayer
-                            videoUrl={take.video_url}
+                            videoUrl={api.takePreviewUrl(project.id, activeShot.id, take.id)}
                             thumbnailUrl={take.last_frame_url}
                             className="w-full rounded bg-black max-h-52 h-40"
                           />
@@ -2306,7 +2306,7 @@ export default function App() {
                           </div>
                           {take.video_url ? (
                             <TakeVideoPlayer
-                              videoUrl={take.video_url}
+                              videoUrl={api.takePreviewUrl(project.id, shot.id, take.id)}
                               thumbnailUrl={take.last_frame_url}
                               className="w-full rounded bg-black max-h-64 h-44"
                             />

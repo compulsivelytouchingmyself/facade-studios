@@ -166,6 +166,8 @@ export const api = {
   getProject: (id: string) => jsonFetch<Project>(`/api/projects/${id}`),
   shotAudioPreviewUrl: (projectId: string, shotId: string) =>
     `/api/projects/${projectId}/shots/${shotId}/audio-preview`,
+  takePreviewUrl: (projectId: string, shotId: string, takeId: string) =>
+    `/api/projects/${projectId}/shots/${shotId}/takes/${takeId}/preview`,
 
   uploadAlbum: async (projectId: string, file: File, onProgress?: (p: UploadProgress) => void) =>
     chunkedUpload<Project>(file, { target: 'album', project_id: projectId }, onProgress),

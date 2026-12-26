@@ -1198,6 +1198,59 @@ async def upload_album(project_id: str, file: UploadFile = File(...)):
     return _finalize_album_upload(project_id, dst, fname)
 
 
+def _make_proxy_video(src: Path, dst: Path) -> bool:
+    """Create a lightweight CPU-encoded 480p H.264 faststart proxy for fast browser/mobile playback."""
+    if not src.is_file():
+        return False
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_name(f"{dst.stem}.tmp{dst.suffix}")
+    try:
+        subprocess.run(
+            [
+                "ffmpeg", "-y", "-i", str(src),
+                "-vf", "scale=-2:480",
+                "-c:v", "libx264", "-preset", "veryfast", "-crf", "28",
+                "-pix_fmt", "yuv420p",
+                "-c:a", "aac", "-b:a", "64k", "-ac", "2",
+                "-movflags", "+faststart",
+                str(tmp),
+            ],
+            check=True,
+            capture_output=True,
+            timeout=120,
+        )
+        if tmp.is_file() and tmp.stat().st_size > 0:
+            os.replace(tmp, dst)
+            return True
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+    return False
+
+
+@app.get("/api/projects/{project_id}/shots/{shot_id}/takes/{take_id}/preview")
+async def take_video_preview(project_id: str, shot_id: str, take_id: str):
+    """Serve a cached 480p browser proxy for fast playback (falls back to full-res if FFmpeg fails)."""
+    proj = load_project(project_id)
+    shot = next((s for s in proj.shots if s.id == shot_id), None)
+    if not shot:
+        raise HTTPException(status_code=404, detail="Shot not found")
+    take = next((t for t in shot.takes if t.id == take_id), None)
+    if not take or not take.video_path:
+        raise HTTPException(status_code=404, detail="Take video not found")
+    src = Path(take.video_path)
+    if not src.is_file():
+        raise HTTPException(status_code=404, detail="Take video file missing on disk")
+    proxy = src.with_name(f"{src.stem}_proxy480.mp4")
+    if not proxy.is_file() or proxy.stat().st_mtime < src.stat().st_mtime:
+        ok = await asyncio.to_thread(_make_proxy_video, src, proxy)
+        if not ok:
+            return FileResponse(src, media_type="video/mp4")
+    return FileResponse(proxy, media_type="video/mp4")
+
+
 @app.get("/api/projects/{project_id}/shots/{shot_id}/audio-preview")
 async def shot_audio_preview(project_id: str, shot_id: str):
     """Return the exact album slice assigned to a shot as a scrub-friendly audio file."""
