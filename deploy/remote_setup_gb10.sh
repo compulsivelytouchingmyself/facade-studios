@@ -345,7 +345,7 @@ stderr_logfile=/workspace/logs/h3-creative-expander.err.log
 environment=LD_LIBRARY_PATH="$LLAMA_DIR:/usr/local/cuda/lib64",CUDA_VISIBLE_DEVICES="0"
 EOF
 
-if ! supervisorctl status >/dev/null 2>&1; then
+if ! pgrep -x supervisord >/dev/null 2>&1 && ! supervisorctl pid >/dev/null 2>&1; then
   supervisord -c /etc/supervisor/supervisord.conf || true
   sleep 1
 fi
