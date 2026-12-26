@@ -1,5 +1,6 @@
 import unittest
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from manager import cli
 
@@ -19,6 +20,30 @@ class ManagerTests(unittest.TestCase):
 
     def test_command_text_is_verbose_and_copyable(self):
         self.assertEqual(cli.command_text(["git", "merge", "--ff-only", "origin/main"]), "git merge --ff-only origin/main")
+
+    def test_reconcile_supervisor_config_migrates_both_creative_port_references(self):
+        with TemporaryDirectory() as temporary:
+            conf_dir = Path(temporary)
+            rewriter = conf_dir / "h3-prompt-rewriter.conf"
+            studio = conf_dir / "h3-studio.conf"
+            rewriter.write_text(
+                "[program:h3-creative-expander]\ncommand=llama-server --port 8002 --ctx-size 4096\n",
+                encoding="utf-8",
+            )
+            studio.write_text(
+                'environment=H3_CREATIVE_LLM_BASE_URL="http://127.0.0.1:8002/v1"\n',
+                encoding="utf-8",
+            )
+
+            changed = cli.reconcile_supervisor_config(conf_dir)
+
+            self.assertEqual(changed, [rewriter, studio])
+            self.assertIn("--port 8012 ", rewriter.read_text(encoding="utf-8"))
+            self.assertIn("http://127.0.0.1:8012/v1", studio.read_text(encoding="utf-8"))
+            self.assertTrue(rewriter.with_suffix(".conf.pre-creative-8012").is_file())
+            self.assertTrue(studio.with_suffix(".conf.pre-creative-8012").is_file())
+
+            self.assertEqual(cli.reconcile_supervisor_config(conf_dir), [])
 
 
 if __name__ == "__main__":

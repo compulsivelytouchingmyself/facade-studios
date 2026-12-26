@@ -26,6 +26,8 @@ LOG_DIR = Path(os.environ.get("FACADE_MANAGER_LOG_DIR", STATE_DIR / "logs"))
 BACKEND_PID = STATE_DIR / "backend.pid"
 FRONTEND_PID = STATE_DIR / "frontend.pid"
 DEFAULT_EXTRAS_BUCKET = "hf://buckets/Quantumbraid/h3.lora"
+SUPERVISOR_CONF_DIR = Path("/etc/supervisor/conf.d")
+CREATIVE_PORT = 8012
 
 
 class ManagerError(RuntimeError):
@@ -218,6 +220,41 @@ def install_and_build() -> None:
     run(["npm", "run", "build"], cwd=FRONTEND_DIR)
 
 
+def reconcile_supervisor_config(conf_dir: Path = SUPERVISOR_CONF_DIR) -> list[Path]:
+    """Migrate older source installs to the current Creative Expander endpoint."""
+    replacements = {
+        conf_dir / "h3-prompt-rewriter.conf": (
+            ("--port 8002 ", f"--port {CREATIVE_PORT} "),
+        ),
+        conf_dir / "h3-studio.conf": (
+            ("http://127.0.0.1:8002/v1", f"http://127.0.0.1:{CREATIVE_PORT}/v1"),
+        ),
+    }
+    changed: list[Path] = []
+    for path, rules in replacements.items():
+        if not path.is_file():
+            continue
+        original = path.read_text(encoding="utf-8")
+        updated = original
+        for old, new in rules:
+            updated = updated.replace(old, new)
+        if updated == original:
+            continue
+        backup = path.with_suffix(path.suffix + ".pre-creative-8012")
+        if not backup.exists():
+            shutil.copy2(path, backup)
+        temporary = path.with_suffix(path.suffix + ".tmp")
+        temporary.write_text(updated, encoding="utf-8")
+        os.replace(temporary, path)
+        changed.append(path)
+        announce("migrate", f"Aligned Creative Expander service configuration to port {CREATIVE_PORT}: {path}")
+
+    if changed and shutil.which("supervisorctl"):
+        run(["supervisorctl", "reread"], check=False)
+        run(["supervisorctl", "update"], check=False)
+    return changed
+
+
 def start_unmanaged(*, separate_frontend: bool = False) -> None:
     STATE_DIR.mkdir(parents=True, exist_ok=True)
     LOG_DIR.mkdir(parents=True, exist_ok=True)
@@ -326,6 +363,7 @@ def update(*, remote: str, branch: str | None, dry_run: bool, extras: bool = Fal
         announce("git", "Fast-forwarding the working checkout.")
         run(["git", "merge", "--ff-only", f"{remote}/{branch}"])
         install_and_build()
+        reconcile_supervisor_config()
         if extras:
             sync_extras_bucket()
         start_services(state)
