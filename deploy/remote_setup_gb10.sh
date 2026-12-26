@@ -207,7 +207,7 @@ PY
 #    The language model is intentionally kept outside git and downloaded on-box.
 LLAMA_RELEASE="${LLAMA_RELEASE:-b13572}"
 LLAMA_ARCHIVE="${LLAMA_ARCHIVE:-llama-${LLAMA_RELEASE}-bin-ubuntu-cuda-${LLAMA_CUDA}-${LLAMA_ARCH}.tar.gz}"
-LLAMA_PARENT="$REWRITER_DIR/runtime/$LLAMA_RELEASE"
+LLAMA_PARENT="$REWRITER_DIR/runtime/${LLAMA_RELEASE}-cuda-${LLAMA_CUDA}-${LLAMA_ARCH}"
 LLAMA_DIR="$LLAMA_PARENT/llama-$LLAMA_RELEASE"
 MODEL_DIR="$REWRITER_DIR/models"
 mkdir -p "$LLAMA_PARENT" "$MODEL_DIR"
