@@ -7,6 +7,7 @@ import json
 import os
 import random
 import re
+import signal
 import shutil
 import subprocess
 import tempfile
@@ -17,6 +18,7 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
+from urllib.parse import urlparse
 
 import httpx
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
@@ -32,6 +34,7 @@ from comfy_runner import (
     build_h3_workflow_graph,
     comfy_health,
     comfy_object_info,
+    ensure_comfy_ready,
     extract_last_frame_ffmpeg,
     extract_tail_clip_ffmpeg,
     h3_continuation_frame_count,
@@ -56,9 +59,12 @@ from models import (
     RewritePromptRequest,
     Shot,
     ShotSections,
+    StudioSettings,
     TakeResult,
+    RestoreStudioRequest,
     UpdateLoraCatalogRequest,
     UpdateProjectSettingsRequest,
+    UpdateStudioSettingsRequest,
     YoloRunRequest,
 )
 from lora_catalog import (
@@ -81,6 +87,7 @@ TMP_UPLOADS_DIR = DATA_ROOT / "_tmp_uploads"
 FRONTEND_DIST = Path(__file__).resolve().parent.parent / "frontend" / "dist"
 LORAS_ROOT = Path(os.environ.get("H3_LORA_DIR", str(DATA_ROOT / "lora"))).expanduser()
 LORA_CATALOG_PATH = LORAS_ROOT / "LORA_CATALOG.md"
+STUDIO_SETTINGS_PATH = DATA_ROOT / "studio-settings.json"
 
 render_queue: asyncio.Queue[dict] = asyncio.Queue()
 cancelled_shots: set[str] = set()
@@ -202,6 +209,53 @@ def save_project(proj: Project) -> Project:
     return proj
 
 
+_studio_settings_lock = threading.Lock()
+
+
+def load_studio_settings() -> StudioSettings:
+    if STUDIO_SETTINGS_PATH.is_file():
+        try:
+            return StudioSettings.model_validate_json(STUDIO_SETTINGS_PATH.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+
+    # One-time compatibility bridge for installations that stored machine-wide
+    # backup/model choices on the most recently edited project.
+    projects = list_projects() if "list_projects" in globals() else []
+    if projects:
+        recent = projects[0]
+        return StudioSettings(
+            hf_sync_repo=recent.hf_sync_repo,
+            hf_sync_enabled=recent.hf_sync_enabled,
+            creative_model=recent.creative_model,
+            last_hf_sync_at=recent.last_hf_sync_at,
+            last_hf_sync_status=recent.last_hf_sync_status,
+        )
+    return StudioSettings()
+
+
+def save_studio_settings(settings: StudioSettings) -> StudioSettings:
+    with _studio_settings_lock:
+        STUDIO_SETTINGS_PATH.parent.mkdir(parents=True, exist_ok=True)
+        payload = settings.model_dump_json(indent=2) + "\n"
+        fd, tmp_name = tempfile.mkstemp(prefix="studio-settings.json.", suffix=".tmp", dir=STUDIO_SETTINGS_PATH.parent)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(payload)
+                f.flush()
+                os.fsync(f.fileno())
+            os.chmod(tmp_name, 0o664)
+            os.replace(tmp_name, STUDIO_SETTINGS_PATH)
+        except Exception:
+            try:
+                if os.path.exists(tmp_name):
+                    os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
+    return settings
+
+
 def _probe_all_gpu_stats() -> list[dict]:
     """Query live utilization, temperature, power, and memory for every attached NVIDIA GPU."""
     try:
@@ -279,45 +333,39 @@ def _resolve_hf_bucket_uri(target: str) -> str:
     raise ValueError("Bucket target must be hf://buckets/username/bucketname or username/bucketname")
 
 
-def _sync_project_to_hf_sync(project_id: str) -> Project:
-    """Push the entire Studio project store to the configured Hugging Face Bucket."""
-    proj = load_project(project_id)
-    bucket_dest = _resolve_hf_bucket_uri(proj.hf_sync_repo)
+def _sync_studio_to_hf(settings: Optional[StudioSettings] = None) -> StudioSettings:
+    """Push the entire Studio project store using machine-wide backup settings."""
+    settings = settings or load_studio_settings()
+    bucket_dest = _resolve_hf_bucket_uri(settings.hf_sync_repo)
     hf_bin = shutil.which("hf") or "/venv/main/bin/hf"
-
     cmd = [hf_bin, "sync", str(PROJECTS_DIR), bucket_dest]
     proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
     if proc.returncode != 0:
         raise RuntimeError(proc.stderr.strip() or proc.stdout.strip() or f"hf sync exited {proc.returncode}")
+    settings.last_hf_sync_at = _now_iso()
+    settings.last_hf_sync_status = f"Pushed local projects to {bucket_dest}"
+    return save_studio_settings(settings)
 
-    proj.last_hf_sync_at = _now_iso()
-    proj.last_hf_sync_status = f"Pushed local projects to {bucket_dest}"
-    return save_project(proj)
 
-
-def _pull_projects_from_hf_sync(project_id: str) -> Project:
-    """Pull projects from the configured Hugging Face Bucket into local PROJECTS_DIR (non-destructive)."""
-    proj = load_project(project_id)
-    bucket_src = _resolve_hf_bucket_uri(proj.hf_sync_repo)
+def _pull_studio_from_hf(settings: Optional[StudioSettings] = None) -> StudioSettings:
+    """Restore projects into an empty or populated Studio without requiring a project first."""
+    settings = settings or load_studio_settings()
+    bucket_src = _resolve_hf_bucket_uri(settings.hf_sync_repo)
     hf_bin = shutil.which("hf") or "/venv/main/bin/hf"
     PROJECTS_DIR.mkdir(parents=True, exist_ok=True)
-
     cmd = [hf_bin, "sync", bucket_src, str(PROJECTS_DIR)]
     proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
     if proc.returncode != 0:
         raise RuntimeError(proc.stderr.strip() or proc.stdout.strip() or f"hf sync pull exited {proc.returncode}")
-
-    # Re-load current project in case the bucket contained newer metadata for it, then record status.
-    proj = load_project(project_id)
-    proj.last_hf_sync_at = _now_iso()
-    proj.last_hf_sync_status = f"Pulled projects from {bucket_src}"
-    return save_project(proj)
+    settings.last_hf_sync_at = _now_iso()
+    settings.last_hf_sync_status = f"Restored projects from {bucket_src}"
+    return save_studio_settings(settings)
 
 
-def _two_way_sync_hf_sync(project_id: str) -> Project:
+def _two_way_sync_studio_hf(settings: Optional[StudioSettings] = None) -> StudioSettings:
     """Non-destructive two-way sync: pull bucket -> local first, then push local -> bucket."""
-    proj = load_project(project_id)
-    bucket_uri = _resolve_hf_bucket_uri(proj.hf_sync_repo)
+    settings = settings or load_studio_settings()
+    bucket_uri = _resolve_hf_bucket_uri(settings.hf_sync_repo)
     hf_bin = shutil.which("hf") or "/venv/main/bin/hf"
     PROJECTS_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -329,9 +377,45 @@ def _two_way_sync_hf_sync(project_id: str) -> Project:
     if push_proc.returncode != 0:
         raise RuntimeError(push_proc.stderr.strip() or push_proc.stdout.strip() or f"hf sync push exited {push_proc.returncode}")
 
+    settings.last_hf_sync_at = _now_iso()
+    settings.last_hf_sync_status = f"Two-way synced with {bucket_uri}"
+    return save_studio_settings(settings)
+
+
+def _sync_project_to_hf_sync(project_id: str) -> Project:
+    """Compatibility wrapper for older project-scoped callers."""
     proj = load_project(project_id)
-    proj.last_hf_sync_at = _now_iso()
-    proj.last_hf_sync_status = f"Two-way synced with {bucket_uri}"
+    settings = load_studio_settings()
+    if not settings.hf_sync_repo and proj.hf_sync_repo:
+        settings.hf_sync_repo = proj.hf_sync_repo
+        settings.hf_sync_enabled = proj.hf_sync_enabled
+    synced = _sync_studio_to_hf(settings)
+    proj.last_hf_sync_at = synced.last_hf_sync_at
+    proj.last_hf_sync_status = synced.last_hf_sync_status
+    return save_project(proj)
+
+
+def _pull_projects_from_hf_sync(project_id: str) -> Project:
+    proj = load_project(project_id)
+    settings = load_studio_settings()
+    if not settings.hf_sync_repo and proj.hf_sync_repo:
+        settings.hf_sync_repo = proj.hf_sync_repo
+    synced = _pull_studio_from_hf(settings)
+    proj = load_project(project_id)
+    proj.last_hf_sync_at = synced.last_hf_sync_at
+    proj.last_hf_sync_status = synced.last_hf_sync_status
+    return save_project(proj)
+
+
+def _two_way_sync_hf_sync(project_id: str) -> Project:
+    proj = load_project(project_id)
+    settings = load_studio_settings()
+    if not settings.hf_sync_repo and proj.hf_sync_repo:
+        settings.hf_sync_repo = proj.hf_sync_repo
+    synced = _two_way_sync_studio_hf(settings)
+    proj = load_project(project_id)
+    proj.last_hf_sync_at = synced.last_hf_sync_at
+    proj.last_hf_sync_status = synced.last_hf_sync_status
     return save_project(proj)
 
 
@@ -378,6 +462,7 @@ async def _render_single_shot(
     """Render queued take(s) for one shot on `comfy_url`; supports parallel per-take workers."""
     if job_epoch is not None and job_epoch != stop_all_epoch:
         return None
+    await ensure_comfy_ready(comfy_url)
     cancelled_shots.discard(shot_id)
     proj = load_project(project_id)
     shot = next((s for s in proj.shots if s.id == shot_id), None)
@@ -671,9 +756,10 @@ async def _run_yolo_batch(
             shot.approved_take_id = take_id
             shot.status = "approved"
             save_project(proj)
-            if proj.hf_sync_enabled and proj.hf_sync_repo.strip():
+            studio_settings = load_studio_settings()
+            if studio_settings.hf_sync_enabled and studio_settings.hf_sync_repo.strip():
                 try:
-                    await asyncio.to_thread(_sync_project_to_hf_sync, project_id)
+                    await asyncio.to_thread(_sync_studio_to_hf, studio_settings)
                 except Exception as sync_exc:
                     latest = load_project(project_id)
                     latest.last_hf_sync_status = f"Sync error: {sync_exc}"
@@ -736,8 +822,10 @@ async def _render_worker(comfy_url: str) -> None:
             if job_epoch is not None and job_epoch != stop_all_epoch:
                 continue
             proj = load_project(project_id)
+            studio_settings = load_studio_settings()
+            should_sync_studio = bool(studio_settings.hf_sync_enabled and studio_settings.hf_sync_repo.strip())
             sync_project_ids: set[str] = set()
-            if (proj.hf_sync_enabled or proj.sync_after_render) and proj.hf_sync_repo.strip():
+            if proj.sync_after_render and proj.hf_sync_repo.strip():
                 sync_project_ids.add(proj.id)
             for project_dir in PROJECTS_DIR.iterdir() if PROJECTS_DIR.is_dir() else []:
                 project_file = project_dir / "project.json"
@@ -749,6 +837,12 @@ async def _render_worker(comfy_url: str) -> None:
                         sync_project_ids.add(pending.id)
                 except Exception:
                     continue
+            if should_sync_studio:
+                try:
+                    await asyncio.to_thread(_sync_studio_to_hf, studio_settings)
+                except Exception as sync_exc:
+                    studio_settings.last_hf_sync_status = f"Sync error: {sync_exc}"
+                    save_studio_settings(studio_settings)
             for sync_project_id in sync_project_ids:
                 try:
                     await asyncio.to_thread(_sync_project_to_hf_sync, sync_project_id)
@@ -916,6 +1010,61 @@ def list_projects():
                             pass
     items.sort(key=lambda x: x.updated_at, reverse=True)
     return items
+
+
+@app.get("/api/studio/settings", response_model=StudioSettings)
+def get_studio_settings():
+    return load_studio_settings()
+
+
+@app.patch("/api/studio/settings", response_model=StudioSettings)
+def update_studio_settings(req: UpdateStudioSettingsRequest):
+    settings = load_studio_settings()
+    if req.hf_sync_repo is not None:
+        settings.hf_sync_repo = req.hf_sync_repo.strip()
+    if req.hf_sync_enabled is not None:
+        settings.hf_sync_enabled = req.hf_sync_enabled
+    if req.creative_model is not None:
+        settings.creative_model = req.creative_model
+    return save_studio_settings(settings)
+
+
+@app.post("/api/studio/restore-hf")
+async def restore_studio_hf(req: RestoreStudioRequest):
+    """Bootstrap a completely empty instance directly from its Studio bucket."""
+    settings = load_studio_settings()
+    settings.hf_sync_repo = req.hf_sync_repo.strip()
+    save_studio_settings(settings)
+    try:
+        restored = await asyncio.to_thread(_pull_studio_from_hf, settings)
+        projects = list_projects()
+        return {"settings": restored, "project_count": len(projects), "projects": projects}
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/api/studio/sync-hf", response_model=StudioSettings)
+async def sync_studio_hf():
+    try:
+        return await asyncio.to_thread(_sync_studio_to_hf)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/api/studio/pull-hf", response_model=StudioSettings)
+async def pull_studio_hf():
+    try:
+        return await asyncio.to_thread(_pull_studio_from_hf)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/api/studio/sync-hf-both", response_model=StudioSettings)
+async def sync_studio_hf_both():
+    try:
+        return await asyncio.to_thread(_two_way_sync_studio_hf)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
 
 
 def _slugify_project_id(name: str, base_dir: Path | None = None) -> str:
@@ -1453,13 +1602,15 @@ CREATIVE_MODELS = {
     "standard": ("unsloth/gemma-3-4b-it-GGUF", "gemma-3-4b-it-Q4_K_M.gguf"),
     "abliterated": ("bartowski/mlabonne_gemma-3-4b-it-abliterated-GGUF", "gemma-3-4b-it-abliterated-Q4_K_M.gguf"),
 }
+CREATIVE_BASE_URL = os.environ.get("H3_CREATIVE_LLM_BASE_URL", "http://127.0.0.1:8012/v1").rstrip("/")
+_creative_launch_lock = threading.Lock()
 
 
 def _switch_creative_expander_model(mode: str) -> tuple[bool, bool]:
-    """Download the chosen Gemma 3 GGUF if missing, then swap Supervisor's h3-creative-expander model."""
+    """Download the chosen Gemma 3 GGUF and start/restart the selected server."""
     repo, filename = CREATIVE_MODELS[mode]
     rewriter_dir = Path(os.environ.get("H3_REWRITER_DIR", "/workspace/h3-rewriter")).expanduser()
-    model_dir = rewriter_dir / "models"
+    model_dir = Path(os.environ.get("H3_CREATIVE_MODEL_DIR", str(rewriter_dir / "models"))).expanduser()
     model_dir.mkdir(parents=True, exist_ok=True)
     target_path = model_dir / filename
     downloaded = False
@@ -1471,7 +1622,8 @@ def _switch_creative_expander_model(mode: str) -> tuple[bool, bool]:
 
     restarted = False
     conf_path = Path("/etc/supervisor/conf.d/h3-prompt-rewriter.conf")
-    if conf_path.is_file() and shutil.which("supervisorctl"):
+    managed = os.environ.get("H3_CREATIVE_MANAGED", "").strip().lower() in {"1", "true", "yes"}
+    if not managed and conf_path.is_file() and shutil.which("supervisorctl"):
         text = conf_path.read_text(encoding="utf-8")
         # Swap only the h3-creative-expander --model path inside the conf file.
         new_text = re.sub(
@@ -1486,24 +1638,108 @@ def _switch_creative_expander_model(mode: str) -> tuple[bool, bool]:
             subprocess.run(["supervisorctl", "update"], check=False, capture_output=True, timeout=30)
             subprocess.run(["supervisorctl", "restart", "h3-creative-expander"], check=False, capture_output=True, timeout=60)
             restarted = True
+        else:
+            subprocess.run(["supervisorctl", "start", "h3-creative-expander"], check=False, capture_output=True, timeout=60)
+            restarted = True
+    else:
+        with _creative_launch_lock:
+            pid_path = Path(os.environ.get("H3_CREATIVE_PID_FILE", "/workspace/facade/creative-expander.pid"))
+            if pid_path.is_file():
+                try:
+                    old_pid = int(pid_path.read_text(encoding="utf-8").strip())
+                    os.kill(old_pid, signal.SIGTERM)
+                    time.sleep(0.5)
+                except (ValueError, ProcessLookupError, PermissionError, OSError):
+                    pass
+            llama_server = os.environ.get("H3_LLAMA_SERVER", str(rewriter_dir / "llama-server"))
+            port = str(urlparse(CREATIVE_BASE_URL).port or 8012)
+            command = [
+                llama_server, "--model", str(target_path),
+                "--host", "127.0.0.1", "--port", port,
+                "--alias", "gemma-3-4b-creative", "--ctx-size", "4096",
+                "--parallel", "1", "--gpu-layers", "all", "--flash-attn", "on",
+            ]
+            log_dir = Path(os.environ.get("FACADE_WORKSPACE", "/workspace/facade")) / "logs"
+            log_dir.mkdir(parents=True, exist_ok=True)
+            log = (log_dir / "creative-expander.log").open("ab")
+            proc = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+            pid_path.parent.mkdir(parents=True, exist_ok=True)
+            pid_path.write_text(str(proc.pid), encoding="utf-8")
+            restarted = True
     return downloaded, restarted
+
+
+async def _ensure_creative_expander_ready(mode: Optional[str] = None, timeout_sec: float = 90.0) -> None:
+    """Health-check Gemma, self-start the configured worker, then wait before surfacing an error."""
+    chosen = mode or load_studio_settings().creative_model
+    health_url = f"{CREATIVE_BASE_URL}/models"
+    async with httpx.AsyncClient(timeout=3.0) as client:
+        try:
+            response = await client.get(health_url)
+            if response.status_code < 500:
+                return
+        except Exception:
+            pass
+    try:
+        await asyncio.to_thread(_switch_creative_expander_model, chosen)
+    except Exception as exc:
+        raise RuntimeError(f"automatic Gemma launch failed: {exc}") from exc
+    deadline = time.monotonic() + timeout_sec
+    last_error = "no response"
+    while time.monotonic() < deadline:
+        await asyncio.sleep(1.5)
+        async with httpx.AsyncClient(timeout=3.0) as client:
+            try:
+                response = await client.get(health_url)
+                if response.status_code < 500:
+                    return
+                last_error = f"HTTP {response.status_code}"
+            except Exception as exc:
+                last_error = str(exc)
+    raise RuntimeError(f"Gemma was started but did not become healthy at {CREATIVE_BASE_URL}: {last_error}")
 
 
 @app.post("/api/projects/{project_id}/creative-model")
 async def set_project_creative_model(project_id: str, payload: dict):
-    """Switch between standard Gemma 3 4B (default) and optional Gemma 3 4B Abliterated."""
+    """Compatibility route; creative model selection is machine-wide."""
     mode = str(payload.get("mode") or "").strip().lower()
     if mode not in CREATIVE_MODELS:
         raise HTTPException(status_code=400, detail="mode must be 'standard' or 'abliterated'")
     proj = load_project(project_id)
     try:
         downloaded, restarted = await asyncio.to_thread(_switch_creative_expander_model, mode)
+        await _ensure_creative_expander_ready(mode)
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"Failed to switch creative model: {exc}")
     proj.creative_model = mode  # type: ignore[assignment]
     saved = save_project(proj)
+    settings = load_studio_settings()
+    settings.creative_model = mode  # type: ignore[assignment]
+    save_studio_settings(settings)
     return {
         "project": saved,
+        "mode": mode,
+        "filename": CREATIVE_MODELS[mode][1],
+        "downloaded": downloaded,
+        "restarted": restarted,
+    }
+
+
+@app.post("/api/studio/creative-model")
+async def set_studio_creative_model(payload: dict):
+    mode = str(payload.get("mode") or "").strip().lower()
+    if mode not in CREATIVE_MODELS:
+        raise HTTPException(status_code=400, detail="mode must be 'standard' or 'abliterated'")
+    try:
+        downloaded, restarted = await asyncio.to_thread(_switch_creative_expander_model, mode)
+        await _ensure_creative_expander_ready(mode)
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Failed to start creative model: {exc}")
+    settings = load_studio_settings()
+    settings.creative_model = mode  # type: ignore[assignment]
+    save_studio_settings(settings)
+    return {
+        "settings": settings,
         "mode": mode,
         "filename": CREATIVE_MODELS[mode][1],
         "downloaded": downloaded,
@@ -1529,6 +1765,7 @@ async def api_creative_expand_prompt(req: CreativeExpandRequest):
                     previous_prompt = (prev.user_prompt or prev.yolo_original_prompt or prev.raw_prompt or "").strip()
                     break
     try:
+        await _ensure_creative_expander_ready()
         expanded = await creative_expand_prompt(
             idea=req.idea,
             project_prompt=project_prompt,
@@ -1544,7 +1781,7 @@ async def api_creative_expand_prompt(req: CreativeExpandRequest):
         )
         return {"expanded_prompt": expanded, "source": "gemma3", "max_tokens": req.max_tokens}
     except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"Creative expander unavailable (port 8002): {exc}")
+        raise HTTPException(status_code=502, detail=f"Creative expander could not be started or reached at {CREATIVE_BASE_URL}: {exc}")
 
 
 @app.post("/api/prompt/rewrite")

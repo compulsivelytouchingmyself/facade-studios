@@ -109,6 +109,26 @@ class Project(BaseModel):
     sync_after_render: bool = False
 
 
+class StudioSettings(BaseModel):
+    """Machine-wide settings that remain available before any project exists."""
+
+    hf_sync_repo: str = ""
+    hf_sync_enabled: bool = False
+    creative_model: Literal["standard", "abliterated"] = "standard"
+    last_hf_sync_at: Optional[str] = None
+    last_hf_sync_status: Optional[str] = None
+
+
+class UpdateStudioSettingsRequest(BaseModel):
+    hf_sync_repo: Optional[str] = None
+    hf_sync_enabled: Optional[bool] = None
+    creative_model: Optional[Literal["standard", "abliterated"]] = None
+
+
+class RestoreStudioRequest(BaseModel):
+    hf_sync_repo: str
+
+
 class CreateProjectRequest(BaseModel):
     name: str
     parent_project_id: Optional[str] = None

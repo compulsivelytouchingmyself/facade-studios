@@ -66,6 +66,10 @@ REWRITER_FILES = [
     "mmproj-MiniMax-H3-Prompt-Rewriter-Qwen3.8-27B-Ref2VA-F16.gguf",
 ]
 
+CREATIVE_FILES = [
+    ("unsloth/gemma-3-4b-it-GGUF", "gemma-3-4b-it-Q4_K_M.gguf"),
+]
+
 
 def link_download(repo: str, filename: str, target_dir: Path) -> None:
     target_dir.mkdir(parents=True, exist_ok=True)
@@ -88,6 +92,8 @@ def main() -> None:
             filename,
             REWRITER,
         )
+    for repo, filename in CREATIVE_FILES:
+        link_download(repo, filename, REWRITER)
 
 
 if __name__ == "__main__":

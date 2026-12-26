@@ -1,5 +1,8 @@
+import asyncio
 from pathlib import Path
+from unittest.mock import AsyncMock, patch
 
+from backend import comfy_runner
 from backend.comfy_runner import (
     TEXT_ENCODER_BF16,
     TEXT_ENCODER_INT8,
@@ -43,3 +46,17 @@ def test_text_encoder_env_override_wins(tmp_path: Path):
         )
         == "custom_encoder.safetensors"
     )
+
+
+def test_offline_h3_worker_is_started_before_failure():
+    health = AsyncMock(side_effect=[
+        {"online": False, "error": "connection refused"},
+        {"online": True, "stats": {}},
+    ])
+    with patch.object(comfy_runner, "comfy_health", health), patch.object(
+        comfy_runner, "_launch_comfy_worker", return_value="started test worker"
+    ) as launch, patch.object(comfy_runner.asyncio, "sleep", new=AsyncMock()):
+        result = asyncio.run(comfy_runner.ensure_comfy_ready("http://127.0.0.1:8188", timeout_sec=1))
+
+    assert result["online"] is True
+    launch.assert_called_once_with("http://127.0.0.1:8188")

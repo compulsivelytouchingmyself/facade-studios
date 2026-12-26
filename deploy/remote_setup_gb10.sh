@@ -311,7 +311,7 @@ autostart=true
 autorestart=true
 stdout_logfile=/workspace/logs/h3-studio.log
 stderr_logfile=/workspace/logs/h3-studio.err.log
-environment=PYTHONUNBUFFERED="1",H3_COMFY_DIR="$COMFY_DIR",H3_DATA_ROOT="$DATA_ROOT",H3_LORA_DIR="$LORA_DIR",H3_COMFY_URL="http://127.0.0.1:8188",H3_COMFY_URLS="$COMFY_URLS",H3_LLM_BASE_URL="http://127.0.0.1:8001/v1",H3_LLM_MODEL="h3-ref2va-rewriter",H3_CREATIVE_LLM_BASE_URL="http://127.0.0.1:8002/v1",H3_CREATIVE_LLM_MODEL="gemma-3-4b-creative",H3_TEXT_ENCODER="$H3_TEXT_ENCODER"
+environment=PYTHONUNBUFFERED="1",H3_COMFY_DIR="$COMFY_DIR",H3_DATA_ROOT="$DATA_ROOT",H3_LORA_DIR="$LORA_DIR",H3_COMFY_URL="http://127.0.0.1:8188",H3_COMFY_URLS="$COMFY_URLS",H3_LLM_BASE_URL="http://127.0.0.1:8001/v1",H3_LLM_MODEL="h3-ref2va-rewriter",H3_CREATIVE_LLM_BASE_URL="http://127.0.0.1:8012/v1",H3_CREATIVE_LLM_MODEL="gemma-3-4b-creative",H3_CREATIVE_MODEL_DIR="$MODEL_DIR",H3_REWRITER_DIR="$REWRITER_DIR",H3_LLAMA_SERVER="$LLAMA_DIR/llama-server",H3_TEXT_ENCODER="$H3_TEXT_ENCODER"
 EOF
 
 cat > /etc/supervisor/conf.d/h3-prompt-rewriter.conf <<EOF
@@ -329,7 +329,7 @@ stderr_logfile=/workspace/logs/h3-prompt-rewriter.err.log
 environment=LD_LIBRARY_PATH="$LLAMA_DIR:/usr/local/cuda/lib64",CUDA_VISIBLE_DEVICES="0"
 [program:h3-creative-expander]
 directory=$LLAMA_DIR
-command=$LLAMA_DIR/llama-server --model $MODEL_DIR/gemma-3-4b-it-Q4_K_M.gguf --host 127.0.0.1 --port 8002 --alias gemma-3-4b-creative --ctx-size 4096 --parallel 1 --gpu-layers all --flash-attn on
+command=$LLAMA_DIR/llama-server --model $MODEL_DIR/gemma-3-4b-it-Q4_K_M.gguf --host 127.0.0.1 --port 8012 --alias gemma-3-4b-creative --ctx-size 4096 --parallel 1 --gpu-layers all --flash-attn on
 autostart=true
 autorestart=unexpected
 startsecs=5

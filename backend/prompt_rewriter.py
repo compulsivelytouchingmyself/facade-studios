@@ -316,7 +316,7 @@ async def creative_expand_prompt(
     llm_model: str | None = None,
 ) -> str:
     """Use a small Gemma 3 model to add concise creative detail before H3 structural formatting."""
-    base_url = (llm_base_url or os.environ.get("H3_CREATIVE_LLM_BASE_URL") or "http://127.0.0.1:8002/v1").rstrip("/")
+    base_url = (llm_base_url or os.environ.get("H3_CREATIVE_LLM_BASE_URL") or "http://127.0.0.1:8012/v1").rstrip("/")
     model = llm_model or os.environ.get("H3_CREATIVE_LLM_MODEL") or "gemma-3-4b-creative"
     clamped_tokens = max(64, min(512, int(max_tokens)))
 

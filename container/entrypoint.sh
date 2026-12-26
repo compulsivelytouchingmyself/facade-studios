@@ -61,8 +61,8 @@ ln -sfn "$OUTPUTS_DATA_DIR" "$COMFY_DIR/output"
 
 cleanup() {
   trap - TERM INT EXIT
-  kill "${LLAMA_PID:-}" "${COMFY_PID:-}" 2>/dev/null || true
-  wait "${LLAMA_PID:-}" "${COMFY_PID:-}" 2>/dev/null || true
+  kill "${LLAMA_PID:-}" "${CREATIVE_PID:-}" "${COMFY_PID:-}" 2>/dev/null || true
+  wait "${LLAMA_PID:-}" "${CREATIVE_PID:-}" "${COMFY_PID:-}" 2>/dev/null || true
 }
 trap cleanup TERM INT EXIT
 
@@ -76,6 +76,21 @@ export LD_LIBRARY_PATH="/opt/h3-rewriter${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
   --cache-type-k q8_0 --cache-type-v q8_0 --jinja \
   >"$FACADE_WORKSPACE/logs/prompt-rewriter.log" 2>&1 &
 LLAMA_PID=$!
+
+export H3_CREATIVE_LLM_BASE_URL="${H3_CREATIVE_LLM_BASE_URL:-http://127.0.0.1:8012/v1}"
+export H3_CREATIVE_LLM_MODEL="${H3_CREATIVE_LLM_MODEL:-gemma-3-4b-creative}"
+export H3_CREATIVE_MODEL_DIR="${H3_CREATIVE_MODEL_DIR:-$REWRITER_MODELS}"
+export H3_REWRITER_DIR="${H3_REWRITER_DIR:-/opt/h3-rewriter}"
+export H3_LLAMA_SERVER="${H3_LLAMA_SERVER:-/opt/h3-rewriter/llama-server}"
+export H3_CREATIVE_PID_FILE="${H3_CREATIVE_PID_FILE:-$FACADE_WORKSPACE/creative-expander.pid}"
+export H3_CREATIVE_MANAGED=1
+/opt/h3-rewriter/llama-server \
+  --model "$REWRITER_MODELS/gemma-3-4b-it-Q4_K_M.gguf" \
+  --host 127.0.0.1 --port 8012 --alias gemma-3-4b-creative \
+  --ctx-size 4096 --parallel 1 --gpu-layers all --flash-attn on \
+  >"$FACADE_WORKSPACE/logs/creative-expander.log" 2>&1 &
+CREATIVE_PID=$!
+printf '%s' "$CREATIVE_PID" > "$H3_CREATIVE_PID_FILE"
 
 if [[ -z "${H3_COMFY_VRAM_FLAG+x}" ]]; then
   gpu_mem_raw="$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits 2>/dev/null | head -n1 || echo '')"

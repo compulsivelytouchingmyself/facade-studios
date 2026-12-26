@@ -1,4 +1,4 @@
-import { AssemblyProgress, ColorMatchStatus, Project, Shot, ShotSections, SystemStatus } from './types';
+import { AssemblyProgress, ColorMatchStatus, Project, Shot, ShotSections, StudioSettings, SystemStatus } from './types';
 
 export interface UploadProgress {
   loaded: number;
@@ -115,6 +115,31 @@ async function jsonFetch<T>(url: string, init?: RequestInit): Promise<T> {
 
 export const api = {
   getStatus: () => jsonFetch<SystemStatus>('/api/system/status'),
+  getStudioSettings: () => jsonFetch<StudioSettings>('/api/studio/settings'),
+  updateStudioSettings: (hfSyncRepo: string, hfSyncEnabled: boolean) =>
+    jsonFetch<StudioSettings>('/api/studio/settings', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ hf_sync_repo: hfSyncRepo, hf_sync_enabled: hfSyncEnabled }),
+    }),
+  restoreStudioHf: (hfSyncRepo: string) =>
+    jsonFetch<{ settings: StudioSettings; project_count: number; projects: Project[] }>('/api/studio/restore-hf', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ hf_sync_repo: hfSyncRepo }),
+    }),
+  syncStudioHf: () => jsonFetch<StudioSettings>('/api/studio/sync-hf', { method: 'POST' }),
+  pullStudioHf: () => jsonFetch<StudioSettings>('/api/studio/pull-hf', { method: 'POST' }),
+  syncStudioHfBoth: () => jsonFetch<StudioSettings>('/api/studio/sync-hf-both', { method: 'POST' }),
+  setStudioCreativeModel: (mode: 'standard' | 'abliterated') =>
+    jsonFetch<{ settings: StudioSettings; mode: string; filename: string; downloaded: boolean; restarted: boolean }>(
+      '/api/studio/creative-model',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mode }),
+      },
+    ),
   listProjects: () => jsonFetch<Project[]>('/api/projects'),
   createProject: (name: string, parentProjectId?: string | null) =>
     jsonFetch<Project>('/api/projects', {

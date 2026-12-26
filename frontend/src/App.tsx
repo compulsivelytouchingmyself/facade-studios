@@ -23,7 +23,7 @@ import {
   Zap,
 } from 'lucide-react';
 import { api } from './api';
-import { AssemblyProgress, ColorMatchStatus, Project, Shot, SystemStatus, YoloShotDraft } from './types';
+import { AssemblyProgress, ColorMatchStatus, Project, Shot, StudioSettings, SystemStatus, YoloShotDraft } from './types';
 
 function formatTime(sec: number): string {
   const m = Math.floor(sec / 60);
@@ -128,6 +128,7 @@ export default function App() {
   const [status, setStatus] = useState<SystemStatus | null>(null);
   const [projects, setProjects] = useState<Project[]>([]);
   const [project, setProject] = useState<Project | null>(null);
+  const [studioSettings, setStudioSettings] = useState<StudioSettings | null>(null);
   const [activeShotId, setActiveShotId] = useState<string | null>(null);
   const [newProjName, setNewProjName] = useState('');
   const [ideaInput, setIdeaInput] = useState('');
@@ -231,9 +232,13 @@ export default function App() {
 
   const refreshAll = async (selectedProjId?: string) => {
     try {
-      const [st, list] = await Promise.all([api.getStatus(), api.listProjects()]);
+      const [st, list, studio] = await Promise.all([api.getStatus(), api.listProjects(), api.getStudioSettings()]);
       setStatus(st);
       setProjects(list);
+      setStudioSettings(studio);
+      setHfRepoInput(shortBucketTarget(studio.hf_sync_repo || ''));
+      setHfSyncEnabled(Boolean(studio.hf_sync_enabled));
+      setCreativeModelInput(studio.creative_model || 'standard');
       let savedProjId = '';
       let savedShotId = '';
       try {
@@ -251,11 +256,8 @@ export default function App() {
       if (targetId) {
         const p = await api.getProject(targetId);
         setProject(p);
-        setHfRepoInput(shortBucketTarget(p.hf_sync_repo || ''));
-        setHfSyncEnabled(Boolean(p.hf_sync_enabled));
         setProjectPromptInput(p.project_prompt || '');
         setReferenceScopeInput(p.reference_scope || 'shot');
-        setCreativeModelInput(p.creative_model || 'standard');
         setLockedSeedInput(p.locked_seed != null ? String(p.locked_seed) : '');
         if (!activeShotId && p.shots.length > 0) {
           const restoredShot = savedShotId ? p.shots.find((s) => s.id === savedShotId) : undefined;
@@ -745,23 +747,24 @@ export default function App() {
   };
 
   const handleSaveHfSettings = async () => {
-    if (!project) return;
-    const seedVal = parseLockedSeedInput();
-    const p = await api.updateProjectSettings(project.id, hfRepoInput, hfSyncEnabled, projectPromptInput, seedVal, referenceScopeInput);
-    setProject(p);
-    setLockedSeedInput(p.locked_seed != null ? String(p.locked_seed) : '');
-    setReferenceScopeInput(p.reference_scope || 'shot');
+    const studio = await api.updateStudioSettings(hfRepoInput, hfSyncEnabled);
+    setStudioSettings(studio);
+    if (project) {
+      const seedVal = parseLockedSeedInput();
+      const p = await api.updateProjectSettings(project.id, '', false, projectPromptInput, seedVal, referenceScopeInput);
+      setProject(p);
+      setLockedSeedInput(p.locked_seed != null ? String(p.locked_seed) : '');
+      setReferenceScopeInput(p.reference_scope || 'shot');
+    }
   };
 
   const handleSyncHfNow = async () => {
-    if (!project) return;
     setSyncingHf(true);
     try {
-      const seedVal = parseLockedSeedInput();
-      await api.updateProjectSettings(project.id, hfRepoInput, hfSyncEnabled, projectPromptInput, seedVal, referenceScopeInput);
-      const p = await api.syncProjectHfBoth(project.id);
-      setProject(p);
-      await refreshAll(project.id);
+      await api.updateStudioSettings(hfRepoInput, hfSyncEnabled);
+      const studio = await api.syncStudioHfBoth();
+      setStudioSettings(studio);
+      await refreshAll(project?.id);
     } catch (e: any) {
       setErrorMsg(e.message);
     } finally {
@@ -770,14 +773,12 @@ export default function App() {
   };
 
   const handlePullHfNow = async () => {
-    if (!project) return;
     setSyncingHf(true);
     try {
-      const seedVal = parseLockedSeedInput();
-      await api.updateProjectSettings(project.id, hfRepoInput, hfSyncEnabled, projectPromptInput, seedVal, referenceScopeInput);
-      const p = await api.pullProjectHf(project.id);
-      setProject(p);
-      await refreshAll(project.id);
+      await api.updateStudioSettings(hfRepoInput, hfSyncEnabled);
+      const studio = await api.pullStudioHf();
+      setStudioSettings(studio);
+      await refreshAll(project?.id);
     } catch (e: any) {
       setErrorMsg(e.message);
     } finally {
@@ -1097,8 +1098,6 @@ export default function App() {
       if (project?.id !== projectId) {
         const runningProject = await api.getProject(projectId);
         setProject(runningProject);
-        setHfRepoInput(shortBucketTarget(runningProject.hf_sync_repo || ''));
-        setHfSyncEnabled(Boolean(runningProject.hf_sync_enabled));
         setProjectPromptInput(runningProject.project_prompt || '');
       }
       setActiveShotId(shotId);
@@ -1284,7 +1283,7 @@ export default function App() {
           ['tracks', 'Track Splitting', Music],
           ['outputs', 'Outputs & Queue', Film],
           ['color', 'Color Match', Palette],
-          ['settings', 'Project Settings', Sparkles],
+          ['settings', 'Settings', Sparkles],
         ] as const).map(([tab, label, Icon]) => (
           <button
             key={tab}
@@ -1310,8 +1309,49 @@ export default function App() {
 
       {/* Main 3-Column Studio */}
       {!project ? (
-        <div className="flex-1 flex items-center justify-center text-zinc-400 text-sm">
-          Create or select a film project in the top bar to begin.
+        <div className="flex-1 flex items-center justify-center text-zinc-400 text-sm p-6">
+          {workspaceTab !== 'settings' ? (
+            <span>Create or select a film project in the top bar to begin.</span>
+          ) : (
+            <div className="w-full max-w-xl rounded-xl border border-zinc-800 bg-zinc-900/70 p-5 space-y-4">
+              <div>
+                <h2 className="text-base font-semibold text-zinc-100">Restore an Empty Studio</h2>
+                <p className="mt-1 text-xs leading-5 text-zinc-500">No placeholder project is required. Enter the Studio bucket and Facade will restore every project and file it contains.</p>
+              </div>
+              <div className="flex overflow-hidden rounded border border-zinc-800 bg-zinc-950 focus-within:border-emerald-500">
+                <span className="flex items-center border-r border-zinc-800 bg-zinc-900 px-2 text-[11px] text-zinc-500">hf://buckets/</span>
+                <input className="min-w-0 flex-1 bg-transparent px-3 py-2 text-xs outline-none" placeholder="username/bucket" value={hfRepoInput} onChange={(e) => setHfRepoInput(shortBucketTarget(e.target.value))} />
+              </div>
+              <button onClick={handlePullHfNow} disabled={syncingHf || !hfRepoInput.trim()} className="w-full py-2.5 rounded bg-emerald-600 hover:bg-emerald-500 text-white font-medium disabled:opacity-40">
+                {syncingHf ? 'Restoring Studio…' : 'Restore All Projects from Bucket'}
+              </button>
+              <div className="border-t border-zinc-800 pt-4 space-y-2">
+                <div className="text-xs font-semibold text-zinc-300">Creative Expander Model</div>
+                <select
+                  disabled={switchingCreativeModel}
+                  className="w-full bg-zinc-950 border border-zinc-800 focus:border-violet-500 rounded px-3 py-2 text-xs disabled:opacity-50"
+                  value={creativeModelInput}
+                  onChange={async (e) => {
+                    const mode = e.target.value as 'standard' | 'abliterated';
+                    setCreativeModelInput(mode);
+                    setSwitchingCreativeModel(true);
+                    try {
+                      const res = await api.setStudioCreativeModel(mode);
+                      setStudioSettings(res.settings);
+                    } catch (err: any) {
+                      setErrorMsg(`Failed to switch creative model: ${err.message}`);
+                      setCreativeModelInput(studioSettings?.creative_model || 'standard');
+                    } finally {
+                      setSwitchingCreativeModel(false);
+                    }
+                  }}
+                >
+                  <option value="standard">Gemma 3 4B (Standard — Default)</option>
+                  <option value="abliterated">Gemma 3 4B Abliterated</option>
+                </select>
+              </div>
+            </div>
+          )}
         </div>
       ) : (
         <>
@@ -2583,8 +2623,8 @@ export default function App() {
           <main className="flex-1 overflow-y-auto p-6">
             <div className="mx-auto max-w-7xl space-y-5">
               <div>
-                <h2 className="text-lg font-semibold flex items-center gap-2"><Sparkles className="w-5 h-5 text-violet-400" /> Project Settings</h2>
-                <p className="text-sm text-zinc-500">Shared creative direction, the LoRA library, and full-studio backup configuration.</p>
+                <h2 className="text-lg font-semibold flex items-center gap-2"><Sparkles className="w-5 h-5 text-violet-400" /> Studio Settings</h2>
+                <p className="text-sm text-zinc-500">Machine-wide model, LoRA, and backup controls, plus settings for the selected project.</p>
               </div>
               <div className="grid grid-cols-1 xl:grid-cols-3 gap-4 items-start">
                 <section className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-4 space-y-3">
@@ -2623,9 +2663,9 @@ export default function App() {
                     </select>
                   </div>
                   <div className="border-t border-zinc-800 pt-3 space-y-2">
-                    <div className="text-xs font-semibold uppercase tracking-wider text-zinc-400">Creative Expander Model</div>
+                    <div className="text-xs font-semibold uppercase tracking-wider text-zinc-400">Creative Expander Model (Studio-Wide)</div>
                     <p className="text-[11px] leading-4 text-zinc-500">
-                      Select the Gemma 3 4B model used by Creative Expand. Switching to Abliterated downloads it once (~2.5 GB) and swaps the :8002 worker.
+                      Select the Gemma 3 4B model used by Creative Expand. Facade starts the selected worker automatically when needed.
                     </p>
                     <select
                       disabled={switchingCreativeModel}
@@ -2634,15 +2674,14 @@ export default function App() {
                       onChange={async (e) => {
                         const mode = e.target.value as 'standard' | 'abliterated';
                         setCreativeModelInput(mode);
-                        if (!project) return;
                         setSwitchingCreativeModel(true);
                         try {
                           setErrorMsg(null);
-                          const res = await api.setCreativeModel(project.id, mode);
-                          setProject(res.project);
+                          const res = await api.setStudioCreativeModel(mode);
+                          setStudioSettings(res.settings);
                         } catch (err: any) {
                           setErrorMsg(`Failed to switch creative model: ${err.message}`);
-                          setCreativeModelInput(project.creative_model || 'standard');
+                          setCreativeModelInput(studioSettings?.creative_model || 'standard');
                         } finally {
                           setSwitchingCreativeModel(false);
                         }
@@ -2740,7 +2779,8 @@ export default function App() {
                 </section>
 
                 <section className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-4 space-y-3">
-                  <div className="text-xs font-semibold uppercase tracking-wider text-zinc-400 flex items-center gap-1.5"><CloudUpload className="w-3.5 h-3.5 text-emerald-400" /> HF Full-Studio Backup</div>
+                  <div className="text-xs font-semibold uppercase tracking-wider text-zinc-400 flex items-center gap-1.5"><CloudUpload className="w-3.5 h-3.5 text-emerald-400" /> Studio Runtime & Backup</div>
+                  <div className="text-xs font-semibold text-zinc-300">HF Full-Studio Backup</div>
                   <p className="text-xs leading-5 text-zinc-500">Backs up and pulls every project, reference, soundtrack, rendered take, overlap artifact, and assembled output (non-destructive, never deletes).</p>
                   <div className="flex overflow-hidden rounded border border-zinc-800 bg-zinc-950 focus-within:border-emerald-500"><span className="flex items-center border-r border-zinc-800 bg-zinc-900 px-2 text-[11px] text-zinc-500">hf://buckets/</span><input className="min-w-0 flex-1 bg-transparent px-2 py-2 text-xs outline-none" placeholder="username/bucket" value={hfRepoInput} onChange={(e) => setHfRepoInput(shortBucketTarget(e.target.value))} /></div>
                   <label className="flex items-center gap-2 text-xs text-zinc-300"><input type="checkbox" checked={hfSyncEnabled} onChange={(e) => setHfSyncEnabled(e.target.checked)} /> Auto-push after completed generation batches</label>
@@ -2749,7 +2789,7 @@ export default function App() {
                     <button onClick={handlePullHfNow} disabled={syncingHf || !hfRepoInput.trim()} className="py-2 rounded bg-sky-600/20 hover:bg-sky-600/35 border border-sky-500/40 text-sky-200 text-xs disabled:opacity-40">{syncingHf ? 'Syncing…' : 'Pull from Bucket ↓'}</button>
                     <button onClick={handleSyncHfNow} disabled={syncingHf || !hfRepoInput.trim()} className="py-2 rounded bg-emerald-600/25 hover:bg-emerald-600/40 border border-emerald-500/40 text-emerald-200 text-xs disabled:opacity-40">{syncingHf ? 'Syncing…' : 'Two-Way Sync ↕'}</button>
                   </div>
-                  {project.last_hf_sync_status && <div className="text-xs text-zinc-400 break-words">{project.last_hf_sync_status}</div>}
+                  {studioSettings?.last_hf_sync_status && <div className="text-xs text-zinc-400 break-words">{studioSettings.last_hf_sync_status}</div>}
                 </section>
               </div>
             </div>

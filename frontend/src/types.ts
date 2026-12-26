@@ -106,6 +106,14 @@ export interface Project {
   sync_after_render?: boolean;
 }
 
+export interface StudioSettings {
+  hf_sync_repo: string;
+  hf_sync_enabled: boolean;
+  creative_model: 'standard' | 'abliterated';
+  last_hf_sync_at?: string;
+  last_hf_sync_status?: string;
+}
+
 export interface GpuStats {
   index?: number;
   name: string;

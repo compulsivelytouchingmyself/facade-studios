@@ -5,12 +5,16 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import shlex
 import shutil
 import subprocess
+import sys
+import threading
 import time
 import uuid
 from pathlib import Path
 from typing import Any, Optional
+from urllib.parse import urlparse
 
 import httpx
 
@@ -24,6 +28,8 @@ COMFY_URLS: list[str] = [
 COMFY_DIR = Path(os.environ.get("H3_COMFY_DIR", "/workspace/ComfyUI")).expanduser()
 COMFY_INPUT_DIR = COMFY_DIR / "input"
 COMFY_OUTPUT_DIR = COMFY_DIR / "output"
+_comfy_launch_lock = threading.Lock()
+_managed_comfy_processes: dict[str, subprocess.Popen] = {}
 TEXT_ENCODER_NVFP4 = "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors"
 TEXT_ENCODER_INT8 = "qwen3vl_32b_minimax_h3_int8_convrot.safetensors"
 TEXT_ENCODER_BF16 = "qwen3vl_32b_minimax_h3_bf16.safetensors"
@@ -127,6 +133,74 @@ async def comfy_health(comfy_url: Optional[str] = None) -> dict[str, Any]:
             "online_count": len(online_workers),
         }
     return {"online": False, "error": "; ".join(errors) or "No ComfyUI workers reachable"}
+
+
+def _launch_comfy_worker(comfy_url: str) -> str:
+    """Start a stopped worker through Supervisor, or directly in container mode."""
+    with _comfy_launch_lock:
+        if shutil.which("supervisorctl"):
+            status = subprocess.run(
+                ["supervisorctl", "status"], capture_output=True, text=True, timeout=15, check=False
+            )
+            programs = [
+                line.split()[0]
+                for line in status.stdout.splitlines()
+                if line.strip() and line.split()[0].startswith("h3-comfyui")
+            ]
+            if programs:
+                for program in programs:
+                    subprocess.run(["supervisorctl", "start", program], capture_output=True, timeout=30, check=False)
+                return f"requested Supervisor start for {', '.join(programs)}"
+
+        existing = _managed_comfy_processes.get(comfy_url)
+        if existing and existing.poll() is None:
+            return f"managed ComfyUI process {existing.pid} is already starting"
+
+        parsed = urlparse(comfy_url)
+        host = parsed.hostname or "127.0.0.1"
+        port = parsed.port or 8188
+        command_override = os.environ.get("H3_COMFY_START_COMMAND", "").strip()
+        command = shlex.split(command_override) if command_override else [
+            sys.executable,
+            str(COMFY_DIR / "main.py"),
+            "--listen", host,
+            "--port", str(port),
+            "--disable-auto-launch",
+        ]
+        vram_flag = os.environ.get("H3_COMFY_VRAM_FLAG", "").strip()
+        if not command_override and vram_flag:
+            command.extend(shlex.split(vram_flag))
+        log_dir = Path(os.environ.get("FACADE_WORKSPACE", "/workspace/facade")) / "logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        log = (log_dir / f"comfyui-recovery-{port}.log").open("ab")
+        proc = subprocess.Popen(command, cwd=COMFY_DIR, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+        _managed_comfy_processes[comfy_url] = proc
+        return f"started managed ComfyUI process {proc.pid} on {host}:{port}"
+
+
+async def ensure_comfy_ready(comfy_url: Optional[str] = None, timeout_sec: float = 120.0) -> dict[str, Any]:
+    """Return a healthy worker, attempting a launch/restart before failing."""
+    url = (comfy_url or COMFY_URLS[0]).rstrip("/")
+    health = await comfy_health(url)
+    if health.get("online"):
+        return health
+    first_error = str(health.get("error") or "worker did not answer")
+    try:
+        launch_detail = await asyncio.to_thread(_launch_comfy_worker, url)
+    except Exception as exc:
+        raise RuntimeError(f"H3 worker was offline ({first_error}); automatic launch failed: {exc}") from exc
+    deadline = time.monotonic() + timeout_sec
+    last_error = first_error
+    while time.monotonic() < deadline:
+        await asyncio.sleep(2.0)
+        health = await comfy_health(url)
+        if health.get("online"):
+            return health
+        last_error = str(health.get("error") or last_error)
+    raise RuntimeError(
+        f"H3 worker was offline; {launch_detail}, but it did not become healthy within {int(timeout_sec)}s. "
+        f"Last health error: {last_error}"
+    )
 
 
 async def interrupt_comfy(comfy_url: Optional[str] = None) -> None:
