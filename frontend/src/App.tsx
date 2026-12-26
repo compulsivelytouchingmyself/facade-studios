@@ -317,7 +317,19 @@ export default function App() {
 
   const handleCreateProject = async () => {
     if (!newProjName.trim()) return;
+    await flushPendingShotSave();
     const p = await api.createProject(newProjName.trim());
+    setNewProjName('');
+    setProject(p);
+    setActiveShotId(null);
+    refreshAll(p.id);
+  };
+
+  const handleCreateScene = async () => {
+    if (!project || !newProjName.trim()) return;
+    await flushPendingShotSave();
+    const rootId = project.parent_project_id || project.id;
+    const p = await api.createProject(newProjName.trim(), rootId);
     setNewProjName('');
     setProject(p);
     setActiveShotId(null);
@@ -621,8 +633,14 @@ export default function App() {
     }
   };
 
-  const assetMediaUrl = (filename: string) =>
-    `/media/projects/${project?.id}/assets/${encodeURIComponent(filename)}`;
+  const assetMediaUrl = (filename: string) => {
+    const id = project?.id || '';
+    const rel =
+      project?.parent_project_id && id.includes('--')
+        ? `${project.parent_project_id}/scenes/${id.split('--').slice(1).join('--')}`
+        : id;
+    return `/media/projects/${rel}/assets/${encodeURIComponent(filename)}`;
+  };
 
   const handleDownloadLora = async (attachToActiveShot = false) => {
     if (!loraUrl.trim() || !loraCommonName.trim()) return;
@@ -1100,28 +1118,52 @@ export default function App() {
               : (status?.gpu?.name || 'CUDA Studio')}
           </span>
           <select
-            className="bg-zinc-900 border border-zinc-700 rounded px-2.5 py-1 text-sm"
+            className="bg-zinc-900 border border-zinc-700 rounded px-2.5 py-1 text-sm max-w-xs"
             value={project?.id || ''}
-            onChange={(e) => refreshAll(e.target.value)}
+            onChange={(e) => {
+              void flushPendingShotSave();
+              refreshAll(e.target.value);
+            }}
           >
             <option value="" disabled>Select film project…</option>
-            {projects.map((p) => (
-              <option key={p.id} value={p.id}>{p.name}</option>
-            ))}
+            {projects
+              .filter((p) => !p.parent_project_id)
+              .map((root) => (
+                <React.Fragment key={root.id}>
+                  <option value={root.id}>{root.name}</option>
+                  {projects
+                    .filter((s) => s.parent_project_id === root.id)
+                    .map((scene) => (
+                      <option key={scene.id} value={scene.id}>
+                        {'   ↳ '}{scene.scene_name || scene.name}
+                      </option>
+                    ))}
+                </React.Fragment>
+              ))}
           </select>
           <div className="flex items-center gap-1">
             <input
               className="bg-zinc-900 border border-zinc-700 rounded px-2 py-1 text-sm w-40"
-              placeholder="New film title…"
+              placeholder="New project or scene…"
               value={newProjName}
               onChange={(e) => setNewProjName(e.target.value)}
             />
             <button
               onClick={handleCreateProject}
               className="px-2.5 py-1 rounded bg-sky-600 hover:bg-sky-500 text-xs font-medium flex items-center gap-1"
+              title="Create a new top-level project"
             >
-              <Plus className="w-3.5 h-3.5" /> Create
+              <Plus className="w-3.5 h-3.5" /> Project
             </button>
+            {project && (
+              <button
+                onClick={handleCreateScene}
+                className="px-2.5 py-1 rounded bg-violet-600/80 hover:bg-violet-500 text-xs font-medium flex items-center gap-1"
+                title="Create a scene subfolder inside the current project (inherits bucket & settings)"
+              >
+                <Plus className="w-3.5 h-3.5" /> Scene
+              </button>
+            )}
           </div>
         </div>
 

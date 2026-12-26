@@ -134,8 +134,24 @@ def _with_lora_keywords(prompt: str, lora_names: list[str]) -> str:
     return f"Mandatory LoRA Keywords: {keywords}\n\n{prompt.strip()}"
 
 
+SCENE_ID_SEP = "--"
+
+
 def _project_dir(project_id: str) -> Path:
-    return PROJECTS_DIR / project_id
+    """Resolve both root projects (`projects/<id>`) and scene subfolders (`projects/<parent>/scenes/<scene>`)."""
+    direct = PROJECTS_DIR / project_id
+    if direct.exists() or SCENE_ID_SEP not in project_id:
+        return direct
+    parent_id, scene_slug = project_id.split(SCENE_ID_SEP, 1)
+    return PROJECTS_DIR / parent_id / "scenes" / scene_slug
+
+
+def _project_media_rel(project_id: str) -> str:
+    """Return URL path segment relative to /media/projects/ for both root projects and scene subfolders."""
+    if SCENE_ID_SEP in project_id and not (PROJECTS_DIR / project_id).exists():
+        parent_id, scene_slug = project_id.split(SCENE_ID_SEP, 1)
+        return f"{parent_id}/scenes/{scene_slug}"
+    return project_id
 
 
 def _project_json(project_id: str) -> Path:
@@ -524,9 +540,9 @@ async def _render_single_shot(
             extract_last_frame_ffmpeg(dst_mp4, last_png)
 
             take.video_path = str(dst_mp4)
-            take.video_url = f"/media/projects/{project_id}/shots/{shot.id}/{take.id}.mp4"
+            take.video_url = f"/media/projects/{_project_media_rel(project_id)}/shots/{shot.id}/{take.id}.mp4"
             take.last_frame_path = str(last_png)
-            take.last_frame_url = f"/media/projects/{project_id}/shots/{shot.id}/{take.id}_last.png"
+            take.last_frame_url = f"/media/projects/{_project_media_rel(project_id)}/shots/{shot.id}/{take.id}_last.png"
             take.status = "completed"
             take.duration_ms = int((time.monotonic() - t0) * 1000)
             first_completed_id = first_completed_id or take.id
@@ -879,24 +895,37 @@ def api_health():
 @app.get("/api/projects", response_model=list[Project])
 def list_projects():
     items: list[Project] = []
-    for pdir in sorted(PROJECTS_DIR.iterdir()) if PROJECTS_DIR.is_dir() else []:
-        pjson = pdir / "project.json"
-        if pjson.is_file():
-            try:
-                items.append(Project.model_validate_json(pjson.read_text(encoding="utf-8")))
-            except Exception:
-                pass
+    if PROJECTS_DIR.is_dir():
+        for pdir in sorted(PROJECTS_DIR.iterdir()):
+            if not pdir.is_dir():
+                continue
+            pjson = pdir / "project.json"
+            if pjson.is_file():
+                try:
+                    items.append(Project.model_validate_json(pjson.read_text(encoding="utf-8")))
+                except Exception:
+                    pass
+            scenes_dir = pdir / "scenes"
+            if scenes_dir.is_dir():
+                for sdir in sorted(scenes_dir.iterdir()):
+                    sjson = sdir / "project.json"
+                    if sjson.is_file():
+                        try:
+                            items.append(Project.model_validate_json(sjson.read_text(encoding="utf-8")))
+                        except Exception:
+                            pass
     items.sort(key=lambda x: x.updated_at, reverse=True)
     return items
 
 
-def _slugify_project_id(name: str) -> str:
-    """Derive a clean, unique, filesystem-safe project folder ID from the project's common name."""
+def _slugify_project_id(name: str, base_dir: Path | None = None) -> str:
+    """Derive a clean, unique, filesystem-safe slug from a project or scene name."""
+    target_dir = base_dir if base_dir is not None else PROJECTS_DIR
     cleaned = re.sub(r"[^a-z0-9_-]+", "-", (name or "").strip().lower()).strip("-_")
     base = cleaned[:60] or "untitled-film"
     candidate = base
     suffix = 2
-    while (PROJECTS_DIR / candidate).exists():
+    while (target_dir / candidate).exists():
         candidate = f"{base}-{suffix}"
         suffix += 1
     return candidate
@@ -905,8 +934,34 @@ def _slugify_project_id(name: str) -> str:
 @app.post("/api/projects", response_model=Project)
 def create_project(req: CreateProjectRequest):
     display_name = req.name.strip() or "Untitled Film"
-    pid = _slugify_project_id(display_name)
     now = _now_iso()
+    parent_id = (req.parent_project_id or "").strip()
+    if parent_id:
+        # Unwrap if user clicked "+ Scene" while inside an existing scene — nest under the root project.
+        parent = load_project(parent_id)
+        root_id = parent.parent_project_id or parent.id
+        root = load_project(root_id) if root_id != parent.id else parent
+        scenes_dir = _project_dir(root_id) / "scenes"
+        scenes_dir.mkdir(parents=True, exist_ok=True)
+        scene_slug = _slugify_project_id(display_name, base_dir=scenes_dir)
+        pid = f"{root_id}{SCENE_ID_SEP}{scene_slug}"
+        proj = Project(
+            id=pid,
+            name=f"{root.name} / {display_name}",
+            parent_project_id=root_id,
+            scene_name=display_name,
+            created_at=now,
+            updated_at=now,
+            hf_sync_repo=root.hf_sync_repo,
+            hf_sync_enabled=root.hf_sync_enabled,
+            project_prompt=root.project_prompt,
+            reference_scope=root.reference_scope,
+            locked_seed=root.locked_seed,
+            takes_per_render=root.takes_per_render,
+        )
+        return save_project(proj)
+
+    pid = _slugify_project_id(display_name)
     proj = Project(id=pid, name=display_name, created_at=now, updated_at=now)
     return save_project(proj)
 
@@ -1014,7 +1069,7 @@ def _finalize_album_upload(project_id: str, dst: Path, fname: str) -> Project:
     dur = _probe_audio_duration(dst)
     proj.album_filename = fname
     proj.album_path = str(dst)
-    proj.album_url = f"/media/projects/{project_id}/album/{fname}"
+    proj.album_url = f"/media/projects/{_project_media_rel(project_id)}/album/{fname}"
     proj.album_duration_sec = dur
     return save_project(proj)
 
@@ -1906,7 +1961,7 @@ def preview_shot_seam(project_id: str, shot_id: str, payload: dict):
     p1.unlink(missing_ok=True)
     p2.unlink(missing_ok=True)
     return {
-        "preview_url": f"/media/projects/{project_id}/shots/{shot.id}/seam_preview.mp4?v={int(time.time() * 1000)}",
+        "preview_url": f"/media/projects/{_project_media_rel(project_id)}/shots/{shot.id}/seam_preview.mp4?v={int(time.time() * 1000)}",
         "seam_trim_frames": trim_val,
         "seam_end_trim_frames": end_trim_val,
         "seam_crossfade_frames": xfade_val,
@@ -2034,7 +2089,7 @@ def assemble_feature(project_id: str):
                 check=True, capture_output=True,
             )
 
-        proj.assembled_video_url = f"/media/projects/{project_id}/final/master_feature.mp4?v={int(time.time())}"
+        proj.assembled_video_url = f"/media/projects/{_project_media_rel(project_id)}/final/master_feature.mp4?v={int(time.time())}"
         saved = save_project(proj)
         _set_assembly_state(project_id, state="completed", percent=100, step="Feature export ready", video_url=proj.assembled_video_url, error=None)
         return saved
@@ -2169,7 +2224,7 @@ async def start_color_match(project_id: str, payload: dict):
                 mode=mode,  # type: ignore[arg-type]
                 hero_index=hero_index,
                 strength=strength,
-                media_url_prefix=f"/media/projects/{project_id}/color_match",
+                media_url_prefix=f"/media/projects/{_project_media_rel(project_id)}/color_match",
                 progress=lambda pct, step: _set_color_match_state(project_id, state="running", percent=pct, step=step),
             )
             _set_color_match_state(

@@ -84,6 +84,8 @@ export interface Shot {
 export interface Project {
   id: string;
   name: string;
+  parent_project_id?: string | null;
+  scene_name?: string | null;
   created_at: string;
   updated_at: string;
   album_filename?: string;

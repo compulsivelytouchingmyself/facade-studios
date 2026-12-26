@@ -86,6 +86,8 @@ class Shot(BaseModel):
 class Project(BaseModel):
     id: str
     name: str
+    parent_project_id: Optional[str] = None
+    scene_name: Optional[str] = None
     created_at: str
     updated_at: str
     album_filename: Optional[str] = None
@@ -108,6 +110,7 @@ class Project(BaseModel):
 
 class CreateProjectRequest(BaseModel):
     name: str
+    parent_project_id: Optional[str] = None
 
 
 class UpdateProjectSettingsRequest(BaseModel):

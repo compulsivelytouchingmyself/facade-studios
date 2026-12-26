@@ -116,11 +116,14 @@ async function jsonFetch<T>(url: string, init?: RequestInit): Promise<T> {
 export const api = {
   getStatus: () => jsonFetch<SystemStatus>('/api/system/status'),
   listProjects: () => jsonFetch<Project[]>('/api/projects'),
-  createProject: (name: string) =>
+  createProject: (name: string, parentProjectId?: string | null) =>
     jsonFetch<Project>('/api/projects', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ name }),
+      body: JSON.stringify({
+        name,
+        ...(parentProjectId ? { parent_project_id: parentProjectId } : {}),
+      }),
     }),
   updateProjectSettings: (
     projectId: string,
