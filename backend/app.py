@@ -889,11 +889,24 @@ def list_projects():
     return items
 
 
+def _slugify_project_id(name: str) -> str:
+    """Derive a clean, unique, filesystem-safe project folder ID from the project's common name."""
+    cleaned = re.sub(r"[^a-z0-9_-]+", "-", (name or "").strip().lower()).strip("-_")
+    base = cleaned[:60] or "untitled-film"
+    candidate = base
+    suffix = 2
+    while (PROJECTS_DIR / candidate).exists():
+        candidate = f"{base}-{suffix}"
+        suffix += 1
+    return candidate
+
+
 @app.post("/api/projects", response_model=Project)
 def create_project(req: CreateProjectRequest):
-    pid = f"proj-{uuid.uuid4().hex[:8]}"
+    display_name = req.name.strip() or "Untitled Film"
+    pid = _slugify_project_id(display_name)
     now = _now_iso()
-    proj = Project(id=pid, name=req.name.strip() or "Untitled Film", created_at=now, updated_at=now)
+    proj = Project(id=pid, name=display_name, created_at=now, updated_at=now)
     return save_project(proj)
 
 
@@ -913,6 +926,8 @@ def update_project_settings(project_id: str, req: UpdateProjectSettingsRequest):
         proj.takes_per_render = req.takes_per_render
     if req.project_prompt is not None:
         proj.project_prompt = req.project_prompt.strip()
+    if req.reference_scope is not None:
+        proj.reference_scope = req.reference_scope
     if req.clear_locked_seed:
         proj.locked_seed = None
     elif req.locked_seed is not None:
@@ -1035,6 +1050,48 @@ def _finalize_asset_upload(project_id: str, kind: str, role: str, dst: Path, ori
         height=height,
         duration_sec=dur,
     ))
+    # When reference_scope is "project", auto-attach every new reference to all existing shots.
+    if proj.reference_scope == "project":
+        field = {"picture": "picture_asset_ids", "audio": "audio_asset_ids", "video": "video_asset_ids"}[kind]
+        for s in proj.shots:
+            lst = getattr(s, field)
+            if aid not in lst:
+                lst.append(aid)
+    return save_project(proj)
+
+
+@app.post("/api/projects/{project_id}/references/toggle", response_model=Project)
+def toggle_project_reference(project_id: str, payload: dict):
+    """Toggle a reference asset either on one shot or across the entire project depending on reference_scope."""
+    proj = load_project(project_id)
+    kind = str(payload.get("kind") or "")
+    asset_id = str(payload.get("asset_id") or "")
+    shot_id = str(payload.get("shot_id") or "")
+    if kind not in {"picture", "audio", "video"}:
+        raise HTTPException(status_code=400, detail="kind must be picture, audio, or video")
+    if not asset_id:
+        raise HTTPException(status_code=400, detail="asset_id is required")
+    field = {"picture": "picture_asset_ids", "audio": "audio_asset_ids", "video": "video_asset_ids"}[kind]
+
+    if proj.reference_scope == "project":
+        # Determine target state from active shot (if provided) or majority presence across shots
+        anchor = next((s for s in proj.shots if s.id == shot_id), proj.shots[0] if proj.shots else None)
+        currently_attached = bool(anchor and asset_id in getattr(anchor, field))
+        for s in proj.shots:
+            lst = getattr(s, field)
+            if currently_attached:
+                setattr(s, field, [x for x in lst if x != asset_id])
+            elif asset_id not in lst:
+                lst.append(asset_id)
+    else:
+        shot = next((s for s in proj.shots if s.id == shot_id), None)
+        if not shot:
+            raise HTTPException(status_code=404, detail="Shot not found")
+        lst = getattr(shot, field)
+        if asset_id in lst:
+            setattr(shot, field, [x for x in lst if x != asset_id])
+        else:
+            lst.append(asset_id)
     return save_project(proj)
 
 
@@ -1234,8 +1291,15 @@ def create_shot(project_id: str, req: CreateShotRequest):
     else:
         start = 0.0
 
-    # Inherit picture assets from previous shot for visual continuity
-    inherited_pics = list(proj.shots[-1].picture_asset_ids) if proj.shots else []
+    if proj.reference_scope == "project":
+        inherited_pics = [a.id for a in proj.assets if a.kind == "picture"]
+        inherited_auds = [a.id for a in proj.assets if a.kind == "audio"]
+        inherited_vids = [a.id for a in proj.assets if a.kind == "video"]
+    else:
+        # Inherit picture assets from previous shot for visual continuity
+        inherited_pics = list(proj.shots[-1].picture_asset_ids) if proj.shots else []
+        inherited_auds = []
+        inherited_vids = []
     shot = Shot(
         id=f"shot-{uuid.uuid4().hex[:8]}",
         index=idx,
@@ -1247,6 +1311,8 @@ def create_shot(project_id: str, req: CreateShotRequest):
         parent_take_id=req.parent_take_id,
         overlap_frames=req.overlap_frames,
         picture_asset_ids=inherited_pics,
+        audio_asset_ids=inherited_auds,
+        video_asset_ids=inherited_vids,
     )
     proj.shots.append(shot)
     return save_project(proj)

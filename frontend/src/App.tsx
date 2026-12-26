@@ -151,6 +151,7 @@ export default function App() {
   const [hfRepoInput, setHfRepoInput] = useState('');
   const [hfSyncEnabled, setHfSyncEnabled] = useState(false);
   const [projectPromptInput, setProjectPromptInput] = useState('');
+  const [referenceScopeInput, setReferenceScopeInput] = useState<'shot' | 'project'>('shot');
   const [lockedSeedInput, setLockedSeedInput] = useState('');
   const [syncingHf, setSyncingHf] = useState(false);
   const [studioMode, setStudioMode] = useState<'normal' | 'yolo'>('normal');
@@ -202,7 +203,24 @@ export default function App() {
 
   useEffect(() => {
     projectRef.current = project;
+    if (project?.id) {
+      try {
+        window.localStorage.setItem('facade_last_project_id', project.id);
+      } catch {
+        // ignore storage errors
+      }
+    }
   }, [project]);
+
+  useEffect(() => {
+    if (activeShotId) {
+      try {
+        window.localStorage.setItem('facade_last_shot_id', activeShotId);
+      } catch {
+        // ignore storage errors
+      }
+    }
+  }, [activeShotId]);
 
   useEffect(() => {
     setIdeaInput(activeShot?.user_prompt || activeShot?.yolo_original_prompt || '');
@@ -213,16 +231,31 @@ export default function App() {
       const [st, list] = await Promise.all([api.getStatus(), api.listProjects()]);
       setStatus(st);
       setProjects(list);
-      const targetId = selectedProjId || project?.id || list[0]?.id;
+      let savedProjId = '';
+      let savedShotId = '';
+      try {
+        savedProjId = window.localStorage.getItem('facade_last_project_id') || '';
+        savedShotId = window.localStorage.getItem('facade_last_shot_id') || '';
+      } catch {
+        // ignore storage errors
+      }
+      const listIds = new Set(list.map((item) => item.id));
+      const targetId =
+        (selectedProjId && listIds.has(selectedProjId) ? selectedProjId : '') ||
+        (project?.id && listIds.has(project.id) ? project.id : '') ||
+        (savedProjId && listIds.has(savedProjId) ? savedProjId : '') ||
+        list[0]?.id;
       if (targetId) {
         const p = await api.getProject(targetId);
         setProject(p);
         setHfRepoInput(shortBucketTarget(p.hf_sync_repo || ''));
         setHfSyncEnabled(Boolean(p.hf_sync_enabled));
         setProjectPromptInput(p.project_prompt || '');
+        setReferenceScopeInput(p.reference_scope || 'shot');
         setLockedSeedInput(p.locked_seed != null ? String(p.locked_seed) : '');
         if (!activeShotId && p.shots.length > 0) {
-          setActiveShotId(p.shots[0].id);
+          const restoredShot = savedShotId ? p.shots.find((s) => s.id === savedShotId) : undefined;
+          setActiveShotId((restoredShot || p.shots[0]).id);
         }
       }
       if (st.gpu) {
@@ -360,11 +393,54 @@ export default function App() {
     }, 500);
   };
 
+  const flushPendingShotSave = async () => {
+    if (autoSaveTimerRef.current !== null) {
+      window.clearTimeout(autoSaveTimerRef.current);
+      autoSaveTimerRef.current = null;
+    }
+    const curProj = projectRef.current;
+    if (!curProj || dirtyShotIdsRef.current.size === 0) return;
+    const dirtyIds = Array.from(dirtyShotIdsRef.current);
+    for (const sid of dirtyIds) {
+      const shot = curProj.shots.find((s) => s.id === sid);
+      if (!shot) continue;
+      try {
+        await api.updateShot(curProj.id, shot);
+        dirtyShotIdsRef.current.delete(sid);
+      } catch {
+        // leave dirty for next save
+      }
+    }
+  };
+
+  useEffect(() => {
+    const onHide = () => {
+      if (document.visibilityState === 'hidden') {
+        void flushPendingShotSave();
+      }
+    };
+    const onBeforeUnload = () => {
+      void flushPendingShotSave();
+    };
+    document.addEventListener('visibilitychange', onHide);
+    window.addEventListener('pagehide', onBeforeUnload);
+    return () => {
+      document.removeEventListener('visibilitychange', onHide);
+      window.removeEventListener('pagehide', onBeforeUnload);
+    };
+  }, []);
+
   const saveActiveShot = async (shotToSave?: Shot) => {
-    if (!project || !(shotToSave || activeShot)) return;
+    const targetShot = shotToSave || activeShot;
+    if (!project || !targetShot) return;
+    if (autoSaveTimerRef.current !== null) {
+      window.clearTimeout(autoSaveTimerRef.current);
+      autoSaveTimerRef.current = null;
+    }
     setSaving(true);
     try {
-      const p = await api.updateShot(project.id, shotToSave || activeShot!);
+      const p = await api.updateShot(project.id, targetShot);
+      dirtyShotIdsRef.current.delete(targetShot.id);
       setProject(p);
     } finally {
       setSaving(false);
@@ -398,7 +474,6 @@ export default function App() {
         lora_names: activeShot.loras.filter((lora) => lora.enabled).map((lora) => lora.name),
       });
       const updated = { ...activeShot, user_prompt: promptIdea, sections: res.sections, raw_prompt: res.compiled_prompt };
-      updateActiveShot({ user_prompt: promptIdea, sections: res.sections, raw_prompt: res.compiled_prompt });
       await saveActiveShot(updated);
     } catch (e: any) {
       setErrorMsg(`Prompt upscale failed: ${e.message}`);
@@ -497,43 +572,11 @@ export default function App() {
   };
 
   const toggleAssetOnShot = async (kind: 'picture' | 'audio' | 'video', assetId: string) => {
-    if (!project || !activeShot) return;
-    let updatedShot: Shot;
-    if (kind === 'picture') {
-      const exists = activeShot.picture_asset_ids.includes(assetId);
-      updatedShot = {
-        ...activeShot,
-        picture_asset_ids: exists
-          ? activeShot.picture_asset_ids.filter((id) => id !== assetId)
-          : [...activeShot.picture_asset_ids, assetId],
-      };
-    } else if (kind === 'video') {
-      const currentVids = activeShot.video_asset_ids || [];
-      const exists = currentVids.includes(assetId);
-      updatedShot = {
-        ...activeShot,
-        video_asset_ids: exists
-          ? currentVids.filter((id) => id !== assetId)
-          : [...currentVids, assetId],
-      };
-    } else {
-      const exists = activeShot.audio_asset_ids.includes(assetId);
-      updatedShot = {
-        ...activeShot,
-        audio_asset_ids: exists
-          ? activeShot.audio_asset_ids.filter((id) => id !== assetId)
-          : [...activeShot.audio_asset_ids, assetId],
-      };
-    }
-    setProject({
-      ...project,
-      shots: project.shots.map((shot) => (shot.id === updatedShot.id ? updatedShot : shot)),
-    });
+    if (!project) return;
     try {
-      const persisted = await api.updateShot(project.id, updatedShot);
+      const persisted = await api.toggleReference(project.id, kind, assetId, activeShot?.id);
       setProject(persisted);
     } catch (error: any) {
-      setProject(project);
       setErrorMsg(error.message);
     }
   };
@@ -643,9 +686,10 @@ export default function App() {
   const handleSaveHfSettings = async () => {
     if (!project) return;
     const seedVal = parseLockedSeedInput();
-    const p = await api.updateProjectSettings(project.id, hfRepoInput, hfSyncEnabled, projectPromptInput, seedVal);
+    const p = await api.updateProjectSettings(project.id, hfRepoInput, hfSyncEnabled, projectPromptInput, seedVal, referenceScopeInput);
     setProject(p);
     setLockedSeedInput(p.locked_seed != null ? String(p.locked_seed) : '');
+    setReferenceScopeInput(p.reference_scope || 'shot');
   };
 
   const handleSyncHfNow = async () => {
@@ -653,7 +697,7 @@ export default function App() {
     setSyncingHf(true);
     try {
       const seedVal = parseLockedSeedInput();
-      await api.updateProjectSettings(project.id, hfRepoInput, hfSyncEnabled, projectPromptInput, seedVal);
+      await api.updateProjectSettings(project.id, hfRepoInput, hfSyncEnabled, projectPromptInput, seedVal, referenceScopeInput);
       const p = await api.syncProjectHfBoth(project.id);
       setProject(p);
       await refreshAll(project.id);
@@ -669,7 +713,7 @@ export default function App() {
     setSyncingHf(true);
     try {
       const seedVal = parseLockedSeedInput();
-      await api.updateProjectSettings(project.id, hfRepoInput, hfSyncEnabled, projectPromptInput, seedVal);
+      await api.updateProjectSettings(project.id, hfRepoInput, hfSyncEnabled, projectPromptInput, seedVal, referenceScopeInput);
       const p = await api.pullProjectHf(project.id);
       setProject(p);
       await refreshAll(project.id);
@@ -1159,7 +1203,10 @@ export default function App() {
         ] as const).map(([tab, label, Icon]) => (
           <button
             key={tab}
-            onClick={() => setWorkspaceTab(tab)}
+            onClick={() => {
+              void flushPendingShotSave();
+              setWorkspaceTab(tab);
+            }}
             className={`px-3.5 py-1.5 rounded-md border text-xs font-semibold flex items-center gap-1.5 transition ${
               workspaceTab === tab
                 ? 'bg-sky-600/20 border-sky-500/60 text-sky-200'
@@ -2448,6 +2495,37 @@ export default function App() {
                   <div className="text-xs font-semibold uppercase tracking-wider text-zinc-400 flex items-center gap-1.5"><Sparkles className="w-3.5 h-3.5 text-violet-400" /> Project-Wide Prompt</div>
                   <textarea rows={14} className="w-full resize-y bg-zinc-950 border border-zinc-800 focus:border-violet-500 rounded p-3 text-sm leading-6" placeholder="Shared vibe, visual language, era, cinematography, wardrobe, or style direction for every shot..." value={projectPromptInput} onChange={(e) => setProjectPromptInput(e.target.value)} />
                   <p className="text-xs leading-5 text-zinc-500">Injected before every handwritten shot prompt and before H3 prompt refinement.</p>
+                  <div className="border-t border-zinc-800 pt-3 space-y-2">
+                    <div className="text-xs font-semibold uppercase tracking-wider text-zinc-400">Reference Material Scope</div>
+                    <p className="text-[11px] leading-4 text-zinc-500">
+                      Choose whether uploaded and toggled references (pictures, videos, audio) apply to each shot individually or across the entire project.
+                    </p>
+                    <select
+                      className="w-full bg-zinc-950 border border-zinc-800 focus:border-violet-500 rounded px-2.5 py-2 text-xs"
+                      value={referenceScopeInput}
+                      onChange={async (e) => {
+                        const scope = e.target.value as 'shot' | 'project';
+                        setReferenceScopeInput(scope);
+                        if (!project) return;
+                        try {
+                          const p = await api.updateProjectSettings(
+                            project.id,
+                            hfRepoInput,
+                            hfSyncEnabled,
+                            projectPromptInput,
+                            parseLockedSeedInput(),
+                            scope,
+                          );
+                          setProject(p);
+                        } catch (err: any) {
+                          setErrorMsg(err.message);
+                        }
+                      }}
+                    >
+                      <option value="shot">Per-Shot (choose references for each shot)</option>
+                      <option value="project">Project-Wide (share references across all shots)</option>
+                    </select>
+                  </div>
                   <div className="border-t border-zinc-800 pt-3 space-y-2">
                     <div className="text-xs font-semibold uppercase tracking-wider text-zinc-400">Locked Project Seed</div>
                     <p className="text-[11px] leading-4 text-zinc-500">

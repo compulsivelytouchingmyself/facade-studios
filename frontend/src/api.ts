@@ -128,6 +128,7 @@ export const api = {
     hfSyncEnabled: boolean,
     projectPrompt = '',
     lockedSeed?: number | null,
+    referenceScope?: 'shot' | 'project',
   ) =>
     jsonFetch<Project>(`/api/projects/${projectId}/settings`, {
       method: 'PATCH',
@@ -136,12 +137,19 @@ export const api = {
         hf_sync_repo: hfSyncRepo,
         hf_sync_enabled: hfSyncEnabled,
         project_prompt: projectPrompt,
+        ...(referenceScope ? { reference_scope: referenceScope } : {}),
         ...(lockedSeed === undefined
           ? {}
           : lockedSeed === null
             ? { clear_locked_seed: true }
             : { locked_seed: lockedSeed }),
       }),
+    }),
+  toggleReference: (projectId: string, kind: 'picture' | 'audio' | 'video', assetId: string, shotId?: string) =>
+    jsonFetch<Project>(`/api/projects/${projectId}/references/toggle`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ kind, asset_id: assetId, shot_id: shotId || '' }),
     }),
   updateTakesPerRender: (projectId: string, takesPerRender: number) =>
     jsonFetch<Project>(`/api/projects/${projectId}/settings`, {
