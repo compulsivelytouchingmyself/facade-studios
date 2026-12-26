@@ -1600,7 +1600,7 @@ def update_shot(project_id: str, shot_id: str, updated: Shot):
 
 CREATIVE_MODELS = {
     "standard": ("unsloth/gemma-3-4b-it-GGUF", "gemma-3-4b-it-Q4_K_M.gguf"),
-    "abliterated": ("bartowski/mlabonne_gemma-3-4b-it-abliterated-GGUF", "gemma-3-4b-it-abliterated-Q4_K_M.gguf"),
+    "abliterated": ("bartowski/mlabonne_gemma-3-4b-it-abliterated-GGUF", "mlabonne_gemma-3-4b-it-abliterated-Q4_K_M.gguf"),
 }
 CREATIVE_BASE_URL = os.environ.get("H3_CREATIVE_LLM_BASE_URL", "http://127.0.0.1:8012/v1").rstrip("/")
 _creative_launch_lock = threading.Lock()
