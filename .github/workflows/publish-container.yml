@@ -31,21 +31,24 @@ jobs:
       - uses: docker/setup-docker-action@v5
         with:
           daemon-config: '{"features":{"containerd-snapshotter":true}}'
-      - name: Install Hugging Face Containers
+      - name: Install Hugging Face CLI
         run: |
           curl -LsSf https://hf.co/cli/install.sh | bash
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-          "$HOME/.local/bin/hf" extensions install hf-containers
-      - name: Build and publish ARM64 image
+      - name: Log in to Hugging Face Container Registry
         env:
           HF_OIDC_RESOURCE: containers/Quantumbraid/facade-studios-gb10
-        run: |
-          hf containers build \
-            -t cr.hf.co/quantumbraid/facade-studios-gb10:${GITHUB_SHA::12} \
-            -t cr.hf.co/quantumbraid/facade-studios-gb10:latest \
-            -f container/Dockerfile.gb10 \
-            --platform linux/arm64 \
-            .
+        run: hf auth token | docker login cr.hf.co -u oauth2 --password-stdin
+      - name: Build and publish ARM64 image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: container/Dockerfile.gb10
+          platforms: linux/arm64
+          push: true
+          tags: |
+            cr.hf.co/quantumbraid/facade-studios-gb10:${{ github.sha }}
+            cr.hf.co/quantumbraid/facade-studios-gb10:latest
 
   publish-amd64:
     runs-on: ubuntu-24.04
@@ -63,18 +66,21 @@ jobs:
       - uses: docker/setup-docker-action@v5
         with:
           daemon-config: '{"features":{"containerd-snapshotter":true}}'
-      - name: Install Hugging Face Containers
+      - name: Install Hugging Face CLI
         run: |
           curl -LsSf https://hf.co/cli/install.sh | bash
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-          "$HOME/.local/bin/hf" extensions install hf-containers
-      - name: Build and publish AMD64 (x86_64) image
+      - name: Log in to Hugging Face Container Registry
         env:
           HF_OIDC_RESOURCE: containers/Quantumbraid/facade-studios-x64
-        run: |
-          hf containers build \
-            -t cr.hf.co/quantumbraid/facade-studios-x64:${GITHUB_SHA::12} \
-            -t cr.hf.co/quantumbraid/facade-studios-x64:latest \
-            -f container/Dockerfile.gb10 \
-            --platform linux/amd64 \
-            .
+        run: hf auth token | docker login cr.hf.co -u oauth2 --password-stdin
+      - name: Build and publish AMD64 (x86_64) image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: container/Dockerfile.gb10
+          platforms: linux/amd64
+          push: true
+          tags: |
+            cr.hf.co/quantumbraid/facade-studios-x64:${{ github.sha }}
+            cr.hf.co/quantumbraid/facade-studios-x64:latest
