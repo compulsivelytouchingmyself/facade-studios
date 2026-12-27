@@ -34,6 +34,7 @@ TEXT_ENCODER_NVFP4 = "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors"
 TEXT_ENCODER_INT8 = "qwen3vl_32b_minimax_h3_int8_convrot.safetensors"
 TEXT_ENCODER_BF16 = "qwen3vl_32b_minimax_h3_bf16.safetensors"
 H3_UPSCALER_NODE = "MiniMaxH3LatentUpscale2DT8"
+H3_CORE_NODE = "MiniMaxH3ReferenceToVideo"
 
 
 def _detect_gpu_compute_cap() -> Optional[float]:
@@ -209,9 +210,27 @@ async def ensure_comfy_ready(comfy_url: Optional[str] = None, timeout_sec: float
 
 
 def _repair_h3_extension_and_restart() -> str:
-    """Refresh the mutable T8 extension and restart source-install Comfy workers."""
+    """Refresh compatible mutable Core/T8 checkouts and restart source-install workers."""
     extension = COMFY_DIR / "custom_nodes" / "comfyui-minimax-h3-audio-T8"
     details: list[str] = []
+    if (COMFY_DIR / ".git").is_dir():
+        core_dirty = subprocess.run(
+            ["git", "status", "--porcelain", "--untracked-files=no"],
+            cwd=COMFY_DIR, capture_output=True, text=True, check=True, timeout=20,
+        ).stdout.strip()
+        if core_dirty:
+            raise RuntimeError(f"ComfyUI core has tracked local changes at {COMFY_DIR}; refusing to overwrite them")
+        core_pull = subprocess.run(
+            ["git", "pull", "--ff-only"], cwd=COMFY_DIR,
+            capture_output=True, text=True, check=True, timeout=120,
+        )
+        details.append((core_pull.stdout or "ComfyUI core updated").strip())
+        core_requirements = COMFY_DIR / "requirements.txt"
+        if core_requirements.is_file():
+            subprocess.run(
+                [sys.executable, "-m", "pip", "install", "-r", str(core_requirements)],
+                check=True, timeout=300,
+            )
     if (extension / ".git").is_dir():
         dirty = subprocess.run(
             ["git", "status", "--porcelain", "--untracked-files=no"],
@@ -254,7 +273,28 @@ def _repair_h3_extension_and_restart() -> str:
 
 
 async def h3_engine_health(comfy_url: Optional[str] = None) -> dict[str, Any]:
-    """Report true H3 readiness, including the learned upscaler node contract."""
+    """Report whether the core H3 renderer is ready."""
+    health = await comfy_health(comfy_url)
+    if not health.get("online"):
+        return {**health, "node_registered": False}
+    try:
+        info = await comfy_object_info(H3_CORE_NODE, comfy_url=comfy_url)
+        registered = H3_CORE_NODE in info
+    except Exception as exc:
+        return {**health, "online": False, "node_registered": False, "error": str(exc)}
+    if not registered:
+        return {
+            **health,
+            "online": False,
+            "process_online": True,
+            "node_registered": False,
+            "error": f"Required node {H3_CORE_NODE} is not registered",
+        }
+    return {**health, "online": True, "node_registered": True}
+
+
+async def h3_upscaler_health(comfy_url: Optional[str] = None) -> dict[str, Any]:
+    """Report the learned latent upscaler independently of core H3 readiness."""
     health = await comfy_health(comfy_url)
     if not health.get("online"):
         return {**health, "node_registered": False}
@@ -275,7 +315,7 @@ async def h3_engine_health(comfy_url: Optional[str] = None) -> dict[str, Any]:
 
 
 async def ensure_h3_engine_ready(comfy_url: Optional[str] = None, timeout_sec: float = 180.0) -> dict[str, Any]:
-    """Start or repair H3, then require the official learned upscaler before success."""
+    """Start or repair the core H3 renderer."""
     url = (comfy_url or COMFY_URLS[0]).rstrip("/")
     health = await h3_engine_health(url)
     if health.get("online"):
@@ -291,7 +331,29 @@ async def ensure_h3_engine_ready(comfy_url: Optional[str] = None, timeout_sec: f
         last = await h3_engine_health(url)
         if last.get("online"):
             return last
-    raise RuntimeError(f"H3 did not become ready with {H3_UPSCALER_NODE}: {last.get('error', 'no response')}")
+    raise RuntimeError(f"H3 did not become ready with {H3_CORE_NODE}: {last.get('error', 'no response')}")
+
+
+async def ensure_h3_upscaler_ready(comfy_url: Optional[str] = None, timeout_sec: float = 180.0) -> dict[str, Any]:
+    """Repair/restart ComfyUI and prove the learned latent upscaler node."""
+    url = (comfy_url or COMFY_URLS[0]).rstrip("/")
+    health = await h3_upscaler_health(url)
+    if health.get("online"):
+        return health
+    if health.get("process_online"):
+        await asyncio.to_thread(_repair_h3_extension_and_restart)
+    else:
+        await asyncio.to_thread(_launch_comfy_worker, url)
+    deadline = time.monotonic() + timeout_sec
+    last = health
+    while time.monotonic() < deadline:
+        await asyncio.sleep(2.0)
+        last = await h3_upscaler_health(url)
+        if last.get("online"):
+            return last
+    raise RuntimeError(
+        f"H3 upscaler did not become ready with {H3_UPSCALER_NODE}: {last.get('error', 'no response')}"
+    )
 
 
 async def interrupt_comfy(comfy_url: Optional[str] = None) -> None:

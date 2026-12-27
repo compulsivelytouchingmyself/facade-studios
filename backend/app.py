@@ -39,9 +39,11 @@ from comfy_runner import (
     extract_tail_clip_ffmpeg,
     h3_continuation_frame_count,
     h3_engine_health,
+    h3_upscaler_health,
     h3_frame_count,
     interrupt_comfy,
     ensure_h3_engine_ready,
+    ensure_h3_upscaler_ready,
     resolution_from_mp,
     slice_audio_ffmpeg,
     stage_file_to_comfy_input,
@@ -948,8 +950,9 @@ async def _openai_engine_health(base_url: str) -> dict:
 
 @app.get("/api/system/status")
 async def system_status():
-    comfy, prompt_rewriter, creative_expander = await asyncio.gather(
+    comfy, upscaler, prompt_rewriter, creative_expander = await asyncio.gather(
         h3_engine_health(),
+        h3_upscaler_health(),
         _openai_engine_health(PROMPT_REWRITER_BASE_URL),
         _openai_engine_health(CREATIVE_BASE_URL),
     )
@@ -979,6 +982,7 @@ async def system_status():
         "comfy": comfy,
         "engines": {
             "h3": comfy,
+            "upscaler": upscaler,
             "prompt_rewriter": prompt_rewriter,
             "creative_expander": creative_expander,
         },
@@ -1840,6 +1844,8 @@ async def start_engine(engine: str):
     try:
         if engine == "h3":
             health = await ensure_h3_engine_ready(timeout_sec=180.0)
+        elif engine == "upscaler":
+            health = await ensure_h3_upscaler_ready(timeout_sec=180.0)
         elif engine == "prompt_rewriter":
             await _ensure_prompt_rewriter_ready()
             health = await _openai_engine_health(PROMPT_REWRITER_BASE_URL)

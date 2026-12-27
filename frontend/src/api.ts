@@ -115,7 +115,7 @@ async function jsonFetch<T>(url: string, init?: RequestInit): Promise<T> {
 
 export const api = {
   getStatus: () => jsonFetch<SystemStatus>('/api/system/status'),
-  startEngine: (engine: 'h3' | 'prompt_rewriter' | 'creative_expander') =>
+  startEngine: (engine: 'h3' | 'upscaler' | 'prompt_rewriter' | 'creative_expander') =>
     jsonFetch<{ engine: string; health: { online: boolean; error?: string } }>(`/api/system/engines/${engine}/start`, {
       method: 'POST',
     }),

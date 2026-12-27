@@ -120,6 +120,14 @@ else
     git clone --depth 1 https://github.com/comfyanonymous/ComfyUI.git "$COMFY_DIR"
   fi
 fi
+if [[ -d "$COMFY_DIR/.git" ]]; then
+  if [[ -z "$(git -C "$COMFY_DIR" status --porcelain --untracked-files=no)" ]]; then
+    echo "[facade] Updating ComfyUI core to stay compatible with current H3 custom nodes..."
+    git -C "$COMFY_DIR" pull --ff-only || true
+  else
+    echo "[facade] WARNING: ComfyUI core has tracked local changes; preserving them and skipping its update."
+  fi
+fi
 "$PIP" install --no-cache-dir -r "$COMFY_DIR/requirements.txt"
 
 CUSTOM_NODES="$COMFY_DIR/custom_nodes"

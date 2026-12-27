@@ -174,6 +174,7 @@ export interface SystemStatus {
   comfy: { online: boolean; error?: string; stats?: any; worker_count?: number; online_count?: number };
   engines?: {
     h3: { online: boolean; error?: string; node_registered?: boolean };
+    upscaler?: { online: boolean; error?: string; node_registered?: boolean };
     prompt_rewriter: { online: boolean; error?: string; models?: string[] };
     creative_expander: { online: boolean; error?: string; models?: string[] };
   };

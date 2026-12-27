@@ -208,7 +208,7 @@ export default function App() {
   const [yoloAutoAssemble, setYoloAutoAssemble] = useState(true);
   const [yoloImportSummary, setYoloImportSummary] = useState('');
   const [stoppingAll, setStoppingAll] = useState(false);
-  const [startingEngine, setStartingEngine] = useState<'h3' | 'prompt_rewriter' | 'creative_expander' | null>(null);
+  const [startingEngine, setStartingEngine] = useState<'h3' | 'upscaler' | 'prompt_rewriter' | 'creative_expander' | null>(null);
   const [assemblyProgress, setAssemblyProgress] = useState<AssemblyProgress | null>(null);
   const [cmStatus, setCmStatus] = useState<ColorMatchStatus | null>(null);
   const [cmSourceType, setCmSourceType] = useState<'assembled' | 'upload'>('assembled');
@@ -1130,7 +1130,7 @@ export default function App() {
   };
 
   const handleEngineClick = async (
-    engine: 'h3' | 'prompt_rewriter' | 'creative_expander',
+    engine: 'h3' | 'upscaler' | 'prompt_rewriter' | 'creative_expander',
     online: boolean,
   ) => {
     setStartingEngine(engine);
@@ -1251,6 +1251,7 @@ export default function App() {
           </button>
           {([
             ['h3', 'H3', status?.engines?.h3?.online ?? status?.comfy.online ?? false, status?.engines?.h3?.error || status?.comfy.error],
+            ['upscaler', 'Upscaler', status?.engines?.upscaler?.online ?? false, status?.engines?.upscaler?.error],
             ['prompt_rewriter', 'Prompt AI', status?.engines?.prompt_rewriter?.online ?? false, status?.engines?.prompt_rewriter?.error],
             ['creative_expander', 'Creative', status?.engines?.creative_expander?.online ?? false, status?.engines?.creative_expander?.error],
           ] as const).map(([engine, label, online, detail]) => (

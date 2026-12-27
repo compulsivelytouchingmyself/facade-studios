@@ -29,6 +29,7 @@ DEFAULT_EXTRAS_BUCKET = "hf://buckets/Quantumbraid/h3.lora"
 SUPERVISOR_CONF_DIR = Path("/etc/supervisor/conf.d")
 CREATIVE_PORT = 8012
 H3_UPSCALER_NODE = "MiniMaxH3LatentUpscale2DT8"
+H3_CORE_NODE = "MiniMaxH3ReferenceToVideo"
 
 
 class ManagerError(RuntimeError):
@@ -258,6 +259,23 @@ def refresh_h3_comfy_extension() -> bool:
     return True
 
 
+def refresh_comfy_core() -> bool:
+    """Keep mutable source installs compatible with the current H3 node pack."""
+    comfy_dir = Path(os.environ.get("H3_COMFY_DIR", "/workspace/ComfyUI")).expanduser()
+    if not (comfy_dir / ".git").is_dir():
+        announce("comfy", f"ComfyUI core is immutable at {comfy_dir}; leaving the container-pinned copy intact.")
+        return False
+    dirty = captured(["git", "status", "--porcelain", "--untracked-files=no"], cwd=comfy_dir)
+    if dirty:
+        raise ManagerError("ComfyUI core has tracked local changes; refusing to overwrite them:\n" + dirty)
+    announce("comfy", f"Fast-forwarding ComfyUI core in {comfy_dir} before updating its H3 node pack.")
+    run(["git", "pull", "--ff-only"], cwd=comfy_dir)
+    requirements = comfy_dir / "requirements.txt"
+    if requirements.is_file():
+        run([sys.executable, "-m", "pip", "install", "-r", str(requirements)])
+    return True
+
+
 def restart_comfy_workers(programs: list[str]) -> None:
     if not programs:
         announce("comfy", "No Supervisor-managed ComfyUI worker was found to restart.")
@@ -266,7 +284,23 @@ def restart_comfy_workers(programs: list[str]) -> None:
     run(["supervisorctl", "restart", *programs])
 
 
-def wait_for_comfy_node(node_name: str = H3_UPSCALER_NODE, timeout: int = 180) -> None:
+def _print_comfy_log_tail(programs: list[str], lines: int = 120) -> None:
+    log_root = Path("/workspace/logs")
+    for program in programs or ["comfyui-h3"]:
+        for suffix in (".err.log", ".log"):
+            path = log_root / f"{program}{suffix}"
+            if not path.is_file():
+                continue
+            try:
+                content = path.read_text(encoding="utf-8", errors="replace").splitlines()
+                announce("comfy-log", f"Last {min(lines, len(content))} lines of {path}:")
+                for line in content[-lines:]:
+                    print(line, flush=True)
+            except OSError as exc:
+                announce("comfy-log", f"Could not read {path}: {exc}")
+
+
+def wait_for_comfy_node(node_name: str = H3_UPSCALER_NODE, timeout: int = 90) -> None:
     announce("comfy", f"Waiting for ComfyUI to register {node_name} on 127.0.0.1:8188.")
     deadline = time.monotonic() + timeout
     last_error = "not ready"
@@ -472,17 +506,28 @@ def update(*, remote: str, branch: str | None, dry_run: bool, extras: bool = Fal
         run(["git", "merge", "--ff-only", f"{remote}/{branch}"])
         install_and_build()
         reconcile_supervisor_config()
+        refreshed_core = refresh_comfy_core()
         refreshed_comfy = refresh_h3_comfy_extension()
-        if refreshed_comfy or comfy_programs:
+        if refreshed_core or refreshed_comfy or comfy_programs:
             restart_comfy_workers(comfy_programs)
             comfy_restarted = bool(comfy_programs)
             if comfy_programs:
-                wait_for_comfy_node()
+                try:
+                    wait_for_comfy_node(H3_CORE_NODE, timeout=120)
+                except ManagerError:
+                    _print_comfy_log_tail(comfy_programs)
+                    raise
         if extras:
             sync_extras_bucket()
         start_services(state)
         restarted = True
         wait_for_health()
+        if comfy_programs:
+            try:
+                wait_for_comfy_node(H3_UPSCALER_NODE, timeout=10)
+            except ManagerError as exc:
+                announce("warning", f"Studio is live, but the learned H3 upscaler is unavailable: {exc}")
+                _print_comfy_log_tail(comfy_programs)
         revision = captured(["git", "rev-parse", "--short", "HEAD"])
         announce("done", f"Facade Studios is updated to {revision} and running.")
     finally:
@@ -513,13 +558,18 @@ def status() -> None:
 def repair_comfy() -> None:
     """Refresh, restart, and prove the H3 Comfy extension independently."""
     programs = comfy_supervisor_programs()
+    refresh_comfy_core()
     refresh_h3_comfy_extension()
     restart_comfy_workers(programs)
     if not programs:
         raise ManagerError(
             "No Supervisor-managed comfyui-h3 worker was found. Restart the container or ComfyUI process manually."
         )
-    wait_for_comfy_node()
+    try:
+        wait_for_comfy_node()
+    except ManagerError:
+        _print_comfy_log_tail(programs)
+        raise
     announce("done", f"ComfyUI is running with {H3_UPSCALER_NODE} registered.")
 
 
