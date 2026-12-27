@@ -31,6 +31,8 @@ non_diegetic_music:
 
 Use <Subject N>, <Picture N>, <Video N>, and <Audio N> consistently. Preserve every supplied <Picture N>, <Video N>, and <Audio N> label exactly."""
 
+SPEECH_FORMAT_RULE = """Only literal words intended to be spoken may appear in quotation marks, and every spoken line must be explicitly attributed as <Subject N> says: <d>[Language] words</d>. Never quote camera direction, project direction, staging, appearance, mood, lyrics that merely exist in a supplied soundtrack, or the complete response. When no new dialogue is requested, state that there is no spoken dialogue."""
+
 AUDIO_MASTER_RULE = """When one or more supplied audio references are identified as the music track or soundtrack, treat them as locked audio masters. Mark them fully_copy and explicitly require exact preservation of the supplied waveform, timing, duration, mix, dynamics, vocals, instrumentation, and silence. The target audio must contain only the supplied master audio: do not generate, layer, replace, remix, extend, enhance, duck, or add dialogue, vocals, ambience, room tone, Foley, sound effects, or additional music. Set overall_soundscape to N/A and state the exclusive reuse rule again in non_diegetic_music."""
 
 AUDIO_EXCLUSIVE_TEXT = (
@@ -47,6 +49,24 @@ integrated_multimodal_description: ...
 overall_soundscape: ...
 non_diegetic_music: ..."""
 
+SECTION_NAMES = (
+    "subject_definitions",
+    "summary",
+    "retention_analysis",
+    "detailed_description",
+    "overall_soundscape",
+    "non_diegetic_music",
+)
+
+_SECTION_HEADING_RE = re.compile(
+    r"^(subject[ _-]+definitions|summary|retention[ _-]+analysis|"
+    r"detailed[ _-]+description|overall[ _-]+soundscape|non[ _-]+diegetic[ _-]+music)"
+    r"\s*:\s*(.*)$",
+    flags=re.IGNORECASE,
+)
+
+_WRAPPING_QUOTE_PAIRS = (("\"", "\""), ("'", "'"), ("“", "”"), ("‘", "’"))
+
 
 def compile_sections_to_prompt(sections: ShotSections) -> str:
     """Assemble the 6 canonical H3 REF2AV sections into a single prompt string."""
@@ -62,35 +82,41 @@ def compile_sections_to_prompt(sections: ShotSections) -> str:
 
 
 def parse_prompt_to_sections(text: str) -> ShotSections:
-    """Parse a 6-section REF2AV prompt string back into structured fields."""
-    keys = [
-        "subject_definitions:",
-        "summary:",
-        "retention_analysis:",
-        "detailed_description:",
-        "overall_soundscape:",
-        "non_diegetic_music:",
-    ]
-    buckets: dict[str, list[str]] = {k: [] for k in keys}
+    """Parse REF2AV sections, tolerating harmless heading style variations."""
+    buckets: dict[str, list[str]] = {key: [] for key in SECTION_NAMES}
     current: Optional[str] = None
+    current_index = -1
+    seen: set[str] = set()
     for line in text.splitlines():
         stripped = line.strip()
-        matched = next((k for k in keys if stripped.lower().startswith(k)), None)
-        if matched:
+        heading_candidate = stripped.replace("**", "").replace("__", "").strip()
+        match = _SECTION_HEADING_RE.fullmatch(heading_candidate)
+        matched: Optional[str] = None
+        remainder = ""
+        if match:
+            normalized = re.sub(r"[ -]+", "_", match.group(1).lower())
+            matched_index = SECTION_NAMES.index(normalized)
+            # A heading may only move forward through the canonical document.
+            # This keeps prose like "Summary: ..." inside a later section.
+            if normalized not in seen and matched_index > current_index:
+                matched = normalized
+                remainder = match.group(2).strip()
+        if matched is not None:
             current = matched
-            remainder = stripped[len(matched):].strip()
+            current_index = SECTION_NAMES.index(matched)
+            seen.add(matched)
             if remainder:
                 buckets[current].append(remainder)
         elif current is not None:
             buckets[current].append(line)
 
     return ShotSections(
-        subject_definitions="\n".join(buckets["subject_definitions:"]).strip(),
-        summary="\n".join(buckets["summary:"]).strip(),
-        retention_analysis="\n".join(buckets["retention_analysis:"]).strip(),
-        detailed_description="\n".join(buckets["detailed_description:"]).strip(),
-        overall_soundscape="\n".join(buckets["overall_soundscape:"]).strip() or "N/A",
-        non_diegetic_music="\n".join(buckets["non_diegetic_music:"]).strip() or "N/A",
+        subject_definitions="\n".join(buckets["subject_definitions"]).strip(),
+        summary="\n".join(buckets["summary"]).strip(),
+        retention_analysis="\n".join(buckets["retention_analysis"]).strip(),
+        detailed_description="\n".join(buckets["detailed_description"]).strip(),
+        overall_soundscape="\n".join(buckets["overall_soundscape"]).strip() or "N/A",
+        non_diegetic_music="\n".join(buckets["non_diegetic_music"]).strip() or "N/A",
     )
 
 
@@ -112,7 +138,30 @@ def _clean_model_output(content: str) -> str:
     if cleaned.startswith("```") and cleaned.endswith("```"):
         cleaned = re.sub(r"^```[^\n]*\n?", "", cleaned)
         cleaned = re.sub(r"\n?```$", "", cleaned).strip()
+    # Small models sometimes ignore "no quotes around the whole response".
+    # Remove only a matching pair around the complete response. Literal
+    # dialogue and quotation marks inside the response remain untouched.
+    changed = True
+    while changed and len(cleaned) >= 2:
+        changed = False
+        for opening, closing in _WRAPPING_QUOTE_PAIRS:
+            if cleaned.startswith(opening) and cleaned.endswith(closing):
+                cleaned = cleaned[len(opening):-len(closing)].strip()
+                changed = True
+                break
     return cleaned
+
+
+def split_prompt_context(idea: str) -> tuple[str, str]:
+    """Separate Facade's project-direction envelope from the shot request."""
+    match = re.fullmatch(
+        r"\s*PROJECT-WIDE DIRECTION:\s*(.*?)\s*\n\s*SHOT REQUEST:\s*(.*?)\s*",
+        idea,
+        flags=re.DOTALL | re.IGNORECASE,
+    )
+    if not match:
+        return "", _clean_model_output(idea)
+    return _clean_model_output(match.group(1)), _clean_model_output(match.group(2))
 
 
 def enforce_exclusive_audio(prompt: str, audio_count: int) -> str:
@@ -141,6 +190,7 @@ def build_deterministic_ref2av(
     overlap_frames: int,
     picture_roles: list[str],
     audio_roles: list[str],
+    project_direction: str = "",
 ) -> ShotSections:
     """Build a valid, production-ready 6-section H3 REF2AV prompt without an external LLM."""
     subj_lines = []
@@ -166,6 +216,14 @@ def build_deterministic_ref2av(
             "duration, mix, dynamics, vocals, instrumentation, and silence; generate no additional audio layers."
         )
 
+    project_direction = project_direction.strip()
+    visual_direction = (
+        f"Project-wide visual and tonal direction: {project_direction}\n\n"
+        if project_direction else ""
+    )
+    no_dialogue = bool(
+        re.search(r"\b(?:no|without)\s+(?:spoken\s+)?dialogue\b", project_direction, re.IGNORECASE)
+    )
     audio_tag = " + audio reuse" if audio_roles else ""
     if mode == "continue":
         overlap_sec = overlap_frames / 24.0
@@ -174,7 +232,7 @@ def build_deterministic_ref2av(
             f"The target video is a single continuous shot from beginning to end. {idea.strip()}"
         )
         detailed = (
-            f"Cinematic lighting and color continuity matching the preceding shot.\n\n"
+            f"{visual_direction}Cinematic lighting and color continuity matching the preceding shot.\n\n"
             f"[Shot 1] The camera continues seamlessly from the preceding motion over the first {overlap_sec:.2f}s. "
             f"At 00:{overlap_sec:05.2f}0, {idea.strip()} "
             f"(Paced cleanly across {duration_sec:.2f} seconds as one unbroken take.)"
@@ -185,7 +243,7 @@ def build_deterministic_ref2av(
             f"A cinematic music-video shot featuring <Subject 1>. {idea.strip()}"
         )
         detailed = (
-            f"Cinematic lighting, naturalistic camera movement, and sharp detail.\n\n"
+            f"{visual_direction}Cinematic lighting, naturalistic camera movement, and sharp detail.\n\n"
             f"[Shot 1] {idea.strip()} "
             f"(Paced cleanly across {duration_sec:.2f} seconds.)"
         )
@@ -201,7 +259,13 @@ def build_deterministic_ref2av(
         summary=summary,
         retention_analysis="\n".join(ret_lines),
         detailed_description=detailed,
-        overall_soundscape="N/A" if audio_roles else "Subtle natural room or environment ambience.",
+        overall_soundscape=(
+            "N/A"
+            if audio_roles
+            else "No spoken dialogue. Subtle natural room or environment ambience."
+            if no_dialogue
+            else "Subtle natural room or environment ambience. No additional dialogue is invented."
+        ),
         non_diegetic_music=non_diegetic,
     )
 
@@ -224,6 +288,7 @@ async def rewrite_prompt(
     picture_roles = picture_roles or []
     picture_paths = picture_paths or []
     audio_roles = audio_roles or []
+    project_direction, shot_request = split_prompt_context(idea)
 
     base_url = (llm_base_url or os.environ.get("H3_LLM_BASE_URL", "")).strip()
     model = (llm_model or os.environ.get("H3_LLM_MODEL", "Qwen/Qwen2.5-14B-Instruct")).strip()
@@ -231,6 +296,7 @@ async def rewrite_prompt(
 
     if base_url:
         system = REF2AV_SYSTEM_PROMPT if task == "ref2av" else BASE_SYSTEM_PROMPT
+        system = f"{system}\n\n{SPEECH_FORMAT_RULE}"
         if audio_roles:
             system = f"{system}\n\n{AUDIO_MASTER_RULE}"
         user_msg = (
@@ -240,7 +306,8 @@ async def rewrite_prompt(
             f"Pictures: {picture_roles}\n"
             f"Audios: {audio_roles}\n"
             f"Audio policy: {'The supplied audio is the exclusive locked master. Preserve it exactly and generate no other audio.' if audio_roles else 'Generate audio only as requested.'}\n"
-            f"User request: {idea}"
+            f"Project-wide direction (production constraint; never dialogue): {project_direction or 'N/A'}\n"
+            f"Shot request: {shot_request}"
         )
         headers = {"Content-Type": "application/json"}
         if api_key:
@@ -281,12 +348,13 @@ async def rewrite_prompt(
             logger.warning("H3 prompt rewriter unavailable; using structured fallback: %s", exc)
 
     sections = build_deterministic_ref2av(
-        idea=idea,
+        idea=shot_request,
         duration_sec=duration_sec,
         mode=mode,
         overlap_frames=overlap_frames,
         picture_roles=picture_roles,
         audio_roles=audio_roles,
+        project_direction=project_direction,
     )
     return sections, compile_sections_to_prompt(sections), "structured_template"
 
@@ -294,6 +362,7 @@ async def rewrite_prompt(
 CREATIVE_EXPAND_SYSTEM_PROMPT = """You are a concise, visual film director expanding a brief shot idea into a vivid, camera-ready paragraph for a video model.
 Rules:
 - Output ONLY one tight cinematic paragraph (roughly 80 to 130 words). No markdown headers, no bullet points, no quotes around the whole response, no meta-commentary.
+- It is urgently critical that you do not use extra quotation marks. Quotation marks are permitted only to mark literal dialogue spoken by a character. Never quote camera direction, staging, project direction, visual description, or the complete response.
 - Add concrete visual texture, lighting, atmosphere, subject blocking, micro-actions, lens feel, and camera movement.
 - Preserve any exact spoken words, lyrics, or on-screen text from the user's request verbatim—never invent extra dialogue or text.
 - If a previous shot prompt is provided, maintain visual and narrative continuity (especially for seamless continuations).

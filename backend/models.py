@@ -77,6 +77,7 @@ class Shot(BaseModel):
     yolo_batch_id: Optional[str] = None
     yolo_original_prompt: str = ""
     yolo_prompt_enhanced: bool = False
+    prompt_rewrite_source: Literal["", "llm", "structured_template"] = ""
     yolo_auto_assemble: bool = True
     takes: list[TakeResult] = Field(default_factory=list)
     approved_take_id: Optional[str] = None

@@ -75,6 +75,7 @@ export interface Shot {
   yolo_batch_id?: string;
   yolo_original_prompt?: string;
   yolo_prompt_enhanced?: boolean;
+  prompt_rewrite_source?: '' | 'llm' | 'structured_template';
   yolo_auto_assemble?: boolean;
   takes: TakeResult[];
   approved_take_id?: string;

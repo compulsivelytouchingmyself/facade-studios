@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import random
 import re
@@ -79,6 +80,8 @@ from lora_catalog import (
 )
 from prompt_rewriter import compile_sections_to_prompt, creative_expand_prompt, enforce_exclusive_audio, rewrite_prompt
 
+
+logger = logging.getLogger(__name__)
 
 DATA_ROOT = Path(os.environ.get("H3_DATA_ROOT", "/workspace/h3.user.data")).expanduser()
 PROJECTS_DIR = DATA_ROOT / "projects"
@@ -727,7 +730,7 @@ async def _run_yolo_batch(
                 "state": "rendering",
             })
             try:
-                sections, compiled, _source = await rewrite_prompt(
+                sections, compiled, source = await rewrite_prompt(
                     idea=_with_project_prompt(proj, idea),
                     task="ref2av",
                     duration_sec=shot.duration_sec,
@@ -741,8 +744,9 @@ async def _run_yolo_batch(
                 shot.sections = sections
                 shot.raw_prompt = compiled
                 shot.yolo_prompt_enhanced = True
+                shot.prompt_rewrite_source = source
             except Exception:
-                pass
+                logger.exception("YOLO prompt rewrite failed for project %s shot %s", project_id, sid)
         save_project(proj)
 
         take_id = await _render_single_shot(project_id, sid, job_epoch=job_epoch, comfy_url=comfy_url)

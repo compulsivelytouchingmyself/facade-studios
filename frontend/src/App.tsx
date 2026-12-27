@@ -35,6 +35,23 @@ function shortBucketTarget(value: string): string {
   return value.trim().replace(/^hf:\/\/buckets\//i, '');
 }
 
+function stripWholePromptQuotes(value: string): string {
+  let cleaned = value.trim();
+  const pairs: Array<[string, string]> = [['"', '"'], ["'", "'"], ['“', '”'], ['‘', '’']];
+  let changed = true;
+  while (changed && cleaned.length >= 2) {
+    changed = false;
+    for (const [opening, closing] of pairs) {
+      if (cleaned.startsWith(opening) && cleaned.endsWith(closing)) {
+        cleaned = cleaned.slice(opening.length, -closing.length).trim();
+        changed = true;
+        break;
+      }
+    }
+  }
+  return cleaned;
+}
+
 function formatElapsed(startedAt?: string, now = Date.now()): string {
   if (!startedAt) return '00:00';
   const elapsed = Math.max(0, Math.floor((now - Date.parse(startedAt)) / 1000));
@@ -227,7 +244,7 @@ export default function App() {
   }, [activeShotId]);
 
   useEffect(() => {
-    setIdeaInput(activeShot?.user_prompt || activeShot?.yolo_original_prompt || '');
+    setIdeaInput(stripWholePromptQuotes(activeShot?.user_prompt || activeShot?.yolo_original_prompt || ''));
   }, [activeShot?.id]);
 
   const refreshAll = async (selectedProjId?: string) => {
@@ -494,8 +511,9 @@ export default function App() {
         lora_names: activeShot.loras.filter((l) => l.enabled).map((l) => loraCommonNameForFile(l.name)),
         max_tokens: 220,
       });
-      setIdeaInput(res.expanded_prompt);
-      const updated = { ...activeShot, user_prompt: res.expanded_prompt };
+      const expandedPrompt = stripWholePromptQuotes(res.expanded_prompt);
+      setIdeaInput(expandedPrompt);
+      const updated = { ...activeShot, user_prompt: expandedPrompt };
       await saveActiveShot(updated);
     } catch (e: any) {
       setErrorMsg(`Creative expand failed: ${e.message}`);
@@ -530,7 +548,13 @@ export default function App() {
         audio_roles: audRoles,
         lora_names: activeShot.loras.filter((lora) => lora.enabled).map((lora) => lora.name),
       });
-      const updated = { ...activeShot, user_prompt: promptIdea, sections: res.sections, raw_prompt: res.compiled_prompt };
+      const updated = {
+        ...activeShot,
+        user_prompt: promptIdea,
+        sections: res.sections,
+        raw_prompt: res.compiled_prompt,
+        prompt_rewrite_source: res.source === 'structured_template' ? 'structured_template' as const : 'llm' as const,
+      };
       await saveActiveShot(updated);
     } catch (e: any) {
       setErrorMsg(`Prompt upscale failed: ${e.message}`);
@@ -1850,7 +1874,15 @@ export default function App() {
                   </div>
 
                   <label className="block space-y-1 text-xs">
-                    <span className="text-zinc-400">Refined H3 prompt</span>
+                    <span className="flex items-center gap-2 text-zinc-400">
+                      <span>Refined H3 prompt</span>
+                      {activeShot.prompt_rewrite_source === 'llm' && (
+                        <span className="rounded border border-emerald-500/30 bg-emerald-500/10 px-1.5 py-0.5 text-[10px] text-emerald-300">LLM rewrite</span>
+                      )}
+                      {activeShot.prompt_rewrite_source === 'structured_template' && (
+                        <span className="rounded border border-amber-500/40 bg-amber-500/10 px-1.5 py-0.5 text-[10px] text-amber-300">Template fallback</span>
+                      )}
+                    </span>
                     <textarea
                       rows={15}
                       className="w-full resize-y bg-zinc-950 border border-zinc-800 rounded p-3 font-mono text-[11px] leading-5"
