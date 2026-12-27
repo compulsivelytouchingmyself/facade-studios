@@ -30,6 +30,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
     H3_DATA_ROOT=/workspace/h3.user.data \
     H3_LORA_DIR=/workspace/h3.user.data/lora \
     H3_COMFY_URL=http://127.0.0.1:8188 \
+    H3_PROMPT_REWRITER_BACKEND=comfy \
     H3_LLM_BASE_URL=http://127.0.0.1:8001/v1 \
     H3_LLM_MODEL=h3-ref2va-rewriter
 

@@ -61,21 +61,29 @@ ln -sfn "$OUTPUTS_DATA_DIR" "$COMFY_DIR/output"
 
 cleanup() {
   trap - TERM INT EXIT
-  kill "${LLAMA_PID:-}" "${CREATIVE_PID:-}" "${COMFY_PID:-}" 2>/dev/null || true
-  wait "${LLAMA_PID:-}" "${CREATIVE_PID:-}" "${COMFY_PID:-}" 2>/dev/null || true
+  local pids=()
+  [[ -n "${LLAMA_PID:-}" ]] && pids+=("$LLAMA_PID")
+  [[ -n "${CREATIVE_PID:-}" ]] && pids+=("$CREATIVE_PID")
+  [[ -n "${COMFY_PID:-}" ]] && pids+=("$COMFY_PID")
+  if ((${#pids[@]} > 0)); then
+    kill "${pids[@]}" 2>/dev/null || true
+    wait "${pids[@]}" 2>/dev/null || true
+  fi
 }
 trap cleanup TERM INT EXIT
 
 export LD_LIBRARY_PATH="/opt/h3-rewriter${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-/opt/h3-rewriter/llama-server \
-  --model "$REWRITER_MODELS/MiniMax-H3-Prompt-Rewriter-Qwen3.8-27B-Ref2VA-Q5_K_M.gguf" \
-  --mmproj "$REWRITER_MODELS/mmproj-MiniMax-H3-Prompt-Rewriter-Qwen3.8-27B-Ref2VA-F16.gguf" \
-  --host 127.0.0.1 --port 8001 --alias h3-ref2va-rewriter \
-  --ctx-size 32768 --parallel 1 --gpu-layers all --load-mode none \
-  --flash-attn on --batch-size 1024 --ubatch-size 256 \
-  --cache-type-k q8_0 --cache-type-v q8_0 --jinja \
-  >"$FACADE_WORKSPACE/logs/prompt-rewriter.log" 2>&1 &
-LLAMA_PID=$!
+if [[ "${H3_PROMPT_REWRITER_BACKEND:-comfy}" == "llama" ]]; then
+  /opt/h3-rewriter/llama-server \
+    --model "$REWRITER_MODELS/MiniMax-H3-Prompt-Rewriter-Qwen3.8-27B-Ref2VA-Q5_K_M.gguf" \
+    --mmproj "$REWRITER_MODELS/mmproj-MiniMax-H3-Prompt-Rewriter-Qwen3.8-27B-Ref2VA-F16.gguf" \
+    --host 127.0.0.1 --port 8001 --alias h3-ref2va-rewriter \
+    --ctx-size 32768 --parallel 1 --gpu-layers all --load-mode none \
+    --flash-attn on --batch-size 1024 --ubatch-size 256 \
+    --cache-type-k q8_0 --cache-type-v q8_0 --jinja \
+    >"$FACADE_WORKSPACE/logs/prompt-rewriter.log" 2>&1 &
+  LLAMA_PID=$!
+fi
 
 export H3_CREATIVE_LLM_BASE_URL="${H3_CREATIVE_LLM_BASE_URL:-http://127.0.0.1:8012/v1}"
 export H3_CREATIVE_LLM_MODEL="${H3_CREATIVE_LLM_MODEL:-gemma-3-4b-creative}"

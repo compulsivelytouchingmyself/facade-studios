@@ -1,11 +1,19 @@
+import asyncio
 import sys
 from pathlib import Path
+from unittest.mock import AsyncMock, patch
+
+import httpx
+import pytest
 
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "backend"))
 
+import comfy_runner  # noqa: E402
 from prompt_rewriter import (  # noqa: E402
+    COMFY_REWRITER_FL2VA,
+    COMFY_REWRITER_REF2VA,
     CREATIVE_EXPAND_SYSTEM_PROMPT,
     _clean_model_output,
     build_deterministic_ref2av,
@@ -13,6 +21,7 @@ from prompt_rewriter import (  # noqa: E402
     enforce_literal_dialogue,
     parse_prompt_to_sections,
     quote_dialogue,
+    rewrite_prompt,
     split_prompt_context,
 )
 
@@ -113,3 +122,162 @@ Non Diegetic Music: N/A"""
     assert "Made up words" not in enforced.detailed_description
     assert '<d>[English] "The real line."</d>' in enforced.detailed_description
     assert not enforced.overall_soundscape.startswith("No spoken dialogue")
+
+
+def test_native_comfy_rewriter_selects_ref_model_and_attaches_images(tmp_path: Path):
+    image = tmp_path / "reference.png"
+    image.write_bytes(b"fake-image")
+    generated = """subject_definitions: <Picture 1> is the performer.
+summary: [reference generation] A close performance shot.
+retention_analysis: <Picture 1>: fully_preserved
+detailed_description: [Shot 1] The performer turns toward the camera.
+overall_soundscape: Quiet room tone.
+non_diegetic_music: N/A"""
+    captured: dict = {}
+
+    async def fake_submit(graph, output_node, **_kwargs):
+        captured["graph"] = graph
+        captured["output_node"] = output_node
+        return generated
+
+    with patch("comfy_runner.stage_file_to_comfy_input", return_value="prompt-rewriter/reference.png"), patch(
+        "comfy_runner.submit_text_and_wait", new=AsyncMock(side_effect=fake_submit)
+    ):
+        _sections, _compiled, source = asyncio.run(
+            rewrite_prompt(
+                idea="The performer turns toward camera.",
+                task="ref2av",
+                picture_roles=["performer"],
+                picture_paths=[str(image)],
+                llm_base_url="comfy://native",
+            )
+        )
+
+    graph = captured["graph"]
+    assert graph["1"]["class_type"] == "CLIPLoader"
+    assert graph["1"]["inputs"]["clip_name"] == COMFY_REWRITER_REF2VA
+    assert graph["1"]["inputs"]["type"] == "minimax"
+
+    output_node = graph[captured["output_node"]]
+    assert output_node["class_type"] == "PreviewAny"
+    text_node_id = output_node["inputs"]["source"][0]
+    assert output_node["inputs"]["source"] == [text_node_id, 0]
+
+    text_node = graph[text_node_id]
+    assert text_node["class_type"] == "TextGenerateV2"
+    assert text_node["inputs"]["images.image1"] == ["2", 0]
+    assert "image1" not in text_node["inputs"]
+    assert source == "llm"
+
+
+def test_native_comfy_rewriter_supports_fl2va_base_sections():
+    generated = """integrated_multimodal_description: A wide shot glides across a foggy harbor at dawn.
+overall_soundscape: Gentle waves lapping against wooden pilings.
+non_diegetic_music: N/A"""
+    captured: dict = {}
+
+    async def fake_submit(graph, output_node, **_kwargs):
+        captured["graph"] = graph
+        captured["output_node"] = output_node
+        return generated
+
+    with patch("comfy_runner.submit_text_and_wait", new=AsyncMock(side_effect=fake_submit)):
+        sections, compiled, source = asyncio.run(
+            rewrite_prompt(
+                idea="A foggy harbor at dawn.",
+                task="fl2av",
+                llm_base_url="comfy://native",
+            )
+        )
+
+    assert captured["graph"]["1"]["inputs"]["clip_name"] == COMFY_REWRITER_FL2VA
+    assert source == "llm"
+    assert "foggy harbor" in sections.detailed_description
+    assert compiled.startswith("integrated_multimodal_description:\n")
+
+
+def test_native_comfy_rewriter_falls_back_to_http_server(monkeypatch):
+    monkeypatch.setenv("H3_LLM_BASE_URL", "http://127.0.0.1:8001/v1")
+    generated = """subject_definitions: <Subject 1> is the traveler.
+summary: [reference generation] A dusk walk.
+retention_analysis: <Subject 1>: fully_preserved
+detailed_description: [Shot 1] The traveler walks down the alley.
+overall_soundscape: No spoken dialogue.
+non_diegetic_music: N/A"""
+
+    class FakeResponse:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {"choices": [{"message": {"content": generated}}]}
+
+    class FakeClient:
+        def __init__(self, **_kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+        async def post(self, url, **_kwargs):
+            assert url == "http://127.0.0.1:8001/v1/chat/completions"
+            return FakeResponse()
+
+    with patch("comfy_runner.submit_text_and_wait", new=AsyncMock(side_effect=RuntimeError("node error"))), patch(
+        "prompt_rewriter.httpx.AsyncClient", FakeClient
+    ):
+        sections, _compiled, source = asyncio.run(
+            rewrite_prompt(
+                idea="The traveler walks down the alley.",
+                task="ref2av",
+                llm_base_url="comfy://native",
+            )
+        )
+
+    assert source == "llm"
+    assert "traveler" in sections.subject_definitions
+
+
+def test_submit_text_and_wait_extracts_preview_any_text_and_surfaces_errors():
+    ok_history = {
+        "pid-1": {
+            "status": {"status_str": "success"},
+            "outputs": {"4": {"text": ["  generated prompt text  "]}},
+        }
+    }
+    err_history = {
+        "pid-2": {
+            "status": {"status_str": "error", "messages": ["boom"]},
+            "outputs": {},
+        }
+    }
+
+    def make_client(prompt_id: str, history: dict):
+        class FakeClient:
+            def __init__(self, **_kwargs):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_args):
+                return None
+
+            async def post(self, _url, **_kwargs):
+                return httpx.Response(200, json={"prompt_id": prompt_id})
+
+            async def get(self, _url, **_kwargs):
+                return httpx.Response(200, json=history)
+
+        return FakeClient
+
+    with patch("comfy_runner.httpx.AsyncClient", make_client("pid-1", ok_history)):
+        text = asyncio.run(comfy_runner.submit_text_and_wait({}, "4", comfy_url="http://127.0.0.1:8188"))
+    assert text == "generated prompt text"
+
+    with patch("comfy_runner.httpx.AsyncClient", make_client("pid-2", err_history)):
+        with pytest.raises(RuntimeError, match="ComfyUI text generation error"):
+            asyncio.run(comfy_runner.submit_text_and_wait({}, "4", comfy_url="http://127.0.0.1:8188"))

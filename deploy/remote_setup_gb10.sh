@@ -15,6 +15,7 @@ PROJECTS_DATA_DIR="$DATA_ROOT/projects"
 OUTPUTS_DATA_DIR="$DATA_ROOT/outputs"
 echo "[facade] Unified user data: $DATA_ROOT (lora, projects, outputs)"
 REWRITER_DIR="${H3_REWRITER_DIR:-/workspace/h3-rewriter}"
+H3_PROMPT_REWRITER_BACKEND="${H3_PROMPT_REWRITER_BACKEND:-comfy}"
 VENV="/venv/main"
 PY="$VENV/bin/python"
 PIP="$VENV/bin/pip"
@@ -183,13 +184,14 @@ clone_node "https://github.com/rgthree/rgthree-comfy.git" "rgthree-comfy"
 
 # 3. Download arch/GPU-appropriate H3 models (skip if already present to save bandwidth)
 echo "[facade] Verifying / downloading exact H3 models..."
-"$PY" - "$COMFY_DIR" "$H3_TEXT_ENCODER" <<'PY'
+"$PY" - "$COMFY_DIR" "$H3_TEXT_ENCODER" "$H3_PROMPT_REWRITER_BACKEND" <<'PY'
 import sys
 from pathlib import Path
 from huggingface_hub import hf_hub_download
 
 comfy = Path(sys.argv[1])
 text_encoder = sys.argv[2]
+rewriter_backend = sys.argv[3].strip().lower()
 models = [
     ("OliviaRossi/Minimax-H3-Sulphur3-10Erosmax-SingularityV2-TriPrism-TurboFusion",
      "Sulphur3_10ErosMax_SingularityV2_TriPRISM_TurboFusion_realism_int8_convrot.safetensors",
@@ -207,6 +209,15 @@ models = [
      "minimax_h3_latent_upscaler_2d_conv_v1/minimax_h3_latent_upscaler_2d_conv_v1_fp16.safetensors",
      comfy / "models" / "latent_upscale_models"),
 ]
+if rewriter_backend != "llama":
+    models.extend([
+        ("kozak23/MiniMax-H3-Prompt-Rewriter-Qwen3.5-9B-FL2VA-REF2VA-Heretic-ARA_int8_convrot-ComfyUI",
+         "MiniMax-H3-Prompt-Rewriter-Qwen3.5-9B-FL2VA-Heretic-ARA-int8_convrot.safetensors",
+         comfy / "models" / "text_encoders"),
+        ("kozak23/MiniMax-H3-Prompt-Rewriter-Qwen3.5-9B-FL2VA-REF2VA-Heretic-ARA_int8_convrot-ComfyUI",
+         "MiniMax-H3-Prompt-Rewriter-Qwen3.5-9B-Ref2VA-Heretic-ARA-int8_convrot.safetensors",
+         comfy / "models" / "text_encoders"),
+    ])
 
 for repo, filename, target_dir in models:
     target_dir.mkdir(parents=True, exist_ok=True)
@@ -221,8 +232,8 @@ for repo, filename, target_dir in models:
         dest.symlink_to(downloaded)
 PY
 
-# 4. Install the local multimodal prompt upscaler used by the live Studio.
-#    The language model is intentionally kept outside git and downloaded on-box.
+# 4. Install the local llama.cpp runtime (Creative Expander always uses Gemma 3;
+#    the legacy 27B prompt rewriter GGUF is only downloaded when H3_PROMPT_REWRITER_BACKEND=llama).
 LLAMA_RELEASE="${LLAMA_RELEASE:-b13572}"
 LLAMA_ARCHIVE="${LLAMA_ARCHIVE:-llama-${LLAMA_RELEASE}-bin-ubuntu-cuda-${LLAMA_CUDA}-${LLAMA_ARCH}.tar.gz}"
 LLAMA_PARENT="$REWRITER_DIR/runtime/${LLAMA_RELEASE}-cuda-${LLAMA_CUDA}-${LLAMA_ARCH}"
@@ -241,25 +252,27 @@ if ! LD_LIBRARY_PATH="$LLAMA_DIR:/usr/local/cuda/lib64:${LD_LIBRARY_PATH:-}" "$L
   echo "[facade] WARNING: llama-server did not detect a CUDA GPU device (--list-devices). Prompt enhancing may run on CPU."
 fi
 
-echo "[facade] Verifying / downloading the H3 prompt rewriter..."
-"$PY" - "$MODEL_DIR" <<'PY'
+echo "[facade] Verifying / downloading llama.cpp prompt models..."
+"$PY" - "$MODEL_DIR" "$H3_PROMPT_REWRITER_BACKEND" <<'PY'
 import sys
 from pathlib import Path
 from huggingface_hub import hf_hub_download
 
 target = Path(sys.argv[1])
-repo = "pytraveler/MiniMax-H3-Prompt-Rewriter-Qwen3.8-27B-Ref2VA-GGUF"
-files = [
-    "MiniMax-H3-Prompt-Rewriter-Qwen3.8-27B-Ref2VA-Q5_K_M.gguf",
-    "mmproj-MiniMax-H3-Prompt-Rewriter-Qwen3.8-27B-Ref2VA-F16.gguf",
-]
-for filename in files:
-    dest = target / filename
-    if dest.is_file() and dest.stat().st_size > 1024 * 1024:
-        print(f"  [cached] {dest}")
-        continue
-    print(f"  [download] {repo} -> {filename}")
-    hf_hub_download(repo_id=repo, filename=filename, local_dir=target)
+rewriter_backend = sys.argv[2].strip().lower()
+if rewriter_backend == "llama":
+    repo = "pytraveler/MiniMax-H3-Prompt-Rewriter-Qwen3.8-27B-Ref2VA-GGUF"
+    files = [
+        "MiniMax-H3-Prompt-Rewriter-Qwen3.8-27B-Ref2VA-Q5_K_M.gguf",
+        "mmproj-MiniMax-H3-Prompt-Rewriter-Qwen3.8-27B-Ref2VA-F16.gguf",
+    ]
+    for filename in files:
+        dest = target / filename
+        if dest.is_file() and dest.stat().st_size > 1024 * 1024:
+            print(f"  [cached] {dest}")
+            continue
+        print(f"  [download] {repo} -> {filename}")
+        hf_hub_download(repo_id=repo, filename=filename, local_dir=target)
 
 creative_repo = "unsloth/gemma-3-4b-it-GGUF"
 creative_file = "gemma-3-4b-it-Q4_K_M.gguf"
@@ -333,14 +346,19 @@ autostart=true
 autorestart=true
 stdout_logfile=/workspace/logs/h3-studio.log
 stderr_logfile=/workspace/logs/h3-studio.err.log
-environment=PYTHONUNBUFFERED="1",H3_COMFY_DIR="$COMFY_DIR",H3_DATA_ROOT="$DATA_ROOT",H3_LORA_DIR="$LORA_DIR",H3_COMFY_URL="http://127.0.0.1:8188",H3_COMFY_URLS="$COMFY_URLS",H3_LLM_BASE_URL="http://127.0.0.1:8001/v1",H3_LLM_MODEL="h3-ref2va-rewriter",H3_CREATIVE_LLM_BASE_URL="http://127.0.0.1:8012/v1",H3_CREATIVE_LLM_MODEL="gemma-3-4b-creative",H3_CREATIVE_MODEL_DIR="$MODEL_DIR",H3_REWRITER_DIR="$REWRITER_DIR",H3_LLAMA_SERVER="$LLAMA_DIR/llama-server",H3_TEXT_ENCODER="$H3_TEXT_ENCODER"
+environment=PYTHONUNBUFFERED="1",H3_COMFY_DIR="$COMFY_DIR",H3_DATA_ROOT="$DATA_ROOT",H3_LORA_DIR="$LORA_DIR",H3_COMFY_URL="http://127.0.0.1:8188",H3_COMFY_URLS="$COMFY_URLS",H3_PROMPT_REWRITER_BACKEND="$H3_PROMPT_REWRITER_BACKEND",H3_LLM_BASE_URL="http://127.0.0.1:8001/v1",H3_LLM_MODEL="h3-ref2va-rewriter",H3_CREATIVE_LLM_BASE_URL="http://127.0.0.1:8012/v1",H3_CREATIVE_LLM_MODEL="gemma-3-4b-creative",H3_CREATIVE_MODEL_DIR="$MODEL_DIR",H3_REWRITER_DIR="$REWRITER_DIR",H3_LLAMA_SERVER="$LLAMA_DIR/llama-server",H3_TEXT_ENCODER="$H3_TEXT_ENCODER"
 EOF
+
+REWRITER_AUTOSTART="false"
+if [[ "$H3_PROMPT_REWRITER_BACKEND" == "llama" ]]; then
+  REWRITER_AUTOSTART="true"
+fi
 
 cat > /etc/supervisor/conf.d/h3-prompt-rewriter.conf <<EOF
 [program:h3-prompt-rewriter]
 directory=$LLAMA_DIR
 command=$LLAMA_DIR/llama-server --model $MODEL_DIR/MiniMax-H3-Prompt-Rewriter-Qwen3.8-27B-Ref2VA-Q5_K_M.gguf --mmproj $MODEL_DIR/mmproj-MiniMax-H3-Prompt-Rewriter-Qwen3.8-27B-Ref2VA-F16.gguf --host 127.0.0.1 --port 8001 --alias h3-ref2va-rewriter --ctx-size 32768 --parallel 1 --gpu-layers all --load-mode none --flash-attn on --batch-size 1024 --ubatch-size 256 --cache-type-k q8_0 --cache-type-v q8_0 --jinja
-autostart=true
+autostart=$REWRITER_AUTOSTART
 autorestart=unexpected
 startsecs=5
 startretries=3
@@ -369,7 +387,13 @@ if ! pgrep -x supervisord >/dev/null 2>&1 && ! supervisorctl pid >/dev/null 2>&1
 fi
 supervisorctl reread
 supervisorctl update
-# shellcheck disable=SC2086
-supervisorctl restart h3-prompt-rewriter h3-creative-expander${COMFY_PROGRAMS} h3-studio || supervisorctl start h3-prompt-rewriter h3-creative-expander${COMFY_PROGRAMS} h3-studio
+if [[ "$H3_PROMPT_REWRITER_BACKEND" == "llama" ]]; then
+  # shellcheck disable=SC2086
+  supervisorctl restart h3-prompt-rewriter h3-creative-expander${COMFY_PROGRAMS} h3-studio || supervisorctl start h3-prompt-rewriter h3-creative-expander${COMFY_PROGRAMS} h3-studio
+else
+  supervisorctl stop h3-prompt-rewriter >/dev/null 2>&1 || true
+  # shellcheck disable=SC2086
+  supervisorctl restart h3-creative-expander${COMFY_PROGRAMS} h3-studio || supervisorctl start h3-creative-expander${COMFY_PROGRAMS} h3-studio
+fi
 
 echo "[facade] Facade Studios is live on port 7860."

@@ -42,6 +42,7 @@ from comfy_runner import (
     h3_upscaler_health,
     h3_frame_count,
     interrupt_comfy,
+    ensure_comfy_ready,
     ensure_h3_engine_ready,
     ensure_h3_upscaler_ready,
     resolution_from_mp,
@@ -82,12 +83,21 @@ from lora_catalog import (
     validate_common_name,
 )
 from hf_bucket_sync import bucket_uri, download_tree, two_way_sync_tree, upload_tree
-from prompt_rewriter import compile_sections_to_prompt, creative_expand_prompt, enforce_exclusive_audio, rewrite_prompt
+from prompt_rewriter import (
+    COMFY_REWRITER_FL2VA,
+    COMFY_REWRITER_REF2VA,
+    COMFY_REWRITER_REPO,
+    compile_sections_to_prompt,
+    creative_expand_prompt,
+    enforce_exclusive_audio,
+    rewrite_prompt,
+)
 
 
 logger = logging.getLogger(__name__)
 
 PROMPT_REWRITER_BASE_URL = os.environ.get("H3_LLM_BASE_URL", "http://127.0.0.1:8001/v1").rstrip("/")
+PROMPT_REWRITER_BACKEND = os.environ.get("H3_PROMPT_REWRITER_BACKEND", "comfy").strip().lower()
 CREATIVE_BASE_URL = os.environ.get("H3_CREATIVE_LLM_BASE_URL", "http://127.0.0.1:8012/v1").rstrip("/")
 
 DATA_ROOT = Path(os.environ.get("H3_DATA_ROOT", "/workspace/h3.user.data")).expanduser()
@@ -732,6 +742,7 @@ async def _run_yolo_batch(
                 "state": "rendering",
             })
             try:
+                await _ensure_prompt_rewriter_ready()
                 sections, compiled, source = await rewrite_prompt(
                     idea=_with_project_prompt(proj, idea),
                     dialogue=shot.dialogue,
@@ -743,6 +754,7 @@ async def _run_yolo_batch(
                     picture_roles=pic_roles,
                     picture_paths=pic_paths,
                     audio_roles=aud_roles,
+                    llm_base_url="comfy://native" if PROMPT_REWRITER_BACKEND == "comfy" else None,
                 )
                 shot.sections = sections
                 shot.raw_prompt = compiled
@@ -947,12 +959,51 @@ async def _openai_engine_health(base_url: str) -> dict:
         return {"online": False, "error": str(exc)}
 
 
+async def _prompt_rewriter_health() -> dict:
+    if PROMPT_REWRITER_BACKEND != "comfy":
+        return await _openai_engine_health(PROMPT_REWRITER_BASE_URL)
+    model_dir = COMFY_DIR / "models" / "text_encoders"
+    missing = [
+        name for name in (COMFY_REWRITER_REF2VA, COMFY_REWRITER_FL2VA)
+        if not (model_dir / name).is_file()
+    ]
+    if missing:
+        return {"online": False, "backend": "comfy", "error": f"Missing native prompt model: {', '.join(missing)}"}
+    try:
+        clip_loader, text_generate, preview_any = await asyncio.gather(
+            comfy_object_info("CLIPLoader"),
+            comfy_object_info("TextGenerateV2"),
+            comfy_object_info("PreviewAny"),
+        )
+        missing_nodes = [
+            name for name, info in (
+                ("CLIPLoader", clip_loader),
+                ("TextGenerateV2", text_generate),
+                ("PreviewAny", preview_any),
+            )
+            if name not in info
+        ]
+        if missing_nodes:
+            return {
+                "online": False,
+                "backend": "comfy",
+                "error": f"ComfyUI native text-generation node(s) unavailable: {', '.join(missing_nodes)}",
+            }
+    except Exception as exc:
+        return {"online": False, "backend": "comfy", "error": str(exc)}
+    return {
+        "online": True,
+        "backend": "comfy",
+        "models": [COMFY_REWRITER_REF2VA, COMFY_REWRITER_FL2VA],
+    }
+
+
 @app.get("/api/system/status")
 async def system_status():
     comfy, upscaler, prompt_rewriter, creative_expander = await asyncio.gather(
         h3_engine_health(),
         h3_upscaler_health(),
-        _openai_engine_health(PROMPT_REWRITER_BASE_URL),
+        _prompt_rewriter_health(),
         _openai_engine_health(CREATIVE_BASE_URL),
     )
     models_dir = COMFY_DIR / "models"
@@ -1709,6 +1760,34 @@ def _start_prompt_rewriter() -> str:
 
 
 async def _ensure_prompt_rewriter_ready(timeout_sec: float = 120.0) -> None:
+    if PROMPT_REWRITER_BACKEND == "comfy":
+        health = await _prompt_rewriter_health()
+        if health.get("online"):
+            return
+        await ensure_comfy_ready(timeout_sec=timeout_sec)
+        model_dir = COMFY_DIR / "models" / "text_encoders"
+        model_dir.mkdir(parents=True, exist_ok=True)
+
+        def _download_native_models() -> None:
+            from huggingface_hub import hf_hub_download
+
+            with _prompt_launch_lock:
+                for filename in (COMFY_REWRITER_REF2VA, COMFY_REWRITER_FL2VA):
+                    target = model_dir / filename
+                    if target.is_file() and target.stat().st_size > 1024 * 1024:
+                        continue
+                    hf_hub_download(
+                        repo_id=COMFY_REWRITER_REPO,
+                        filename=filename,
+                        local_dir=str(model_dir),
+                    )
+
+        await asyncio.to_thread(_download_native_models)
+        health = await _prompt_rewriter_health()
+        if health.get("online"):
+            return
+        raise RuntimeError(str(health.get("error") or "native ComfyUI prompt rewriter is unavailable"))
+
     health = await _openai_engine_health(PROMPT_REWRITER_BASE_URL)
     if health.get("online"):
         return
@@ -1847,7 +1926,7 @@ async def start_engine(engine: str):
             health = await ensure_h3_upscaler_ready(timeout_sec=180.0)
         elif engine == "prompt_rewriter":
             await _ensure_prompt_rewriter_ready()
-            health = await _openai_engine_health(PROMPT_REWRITER_BASE_URL)
+            health = await _prompt_rewriter_health()
         elif engine == "creative_expander":
             await _ensure_creative_expander_ready()
             health = await _openai_engine_health(CREATIVE_BASE_URL)
@@ -1976,7 +2055,10 @@ async def api_rewrite_prompt(req: RewritePromptRequest):
         picture_roles=req.picture_roles,
         picture_paths=picture_paths,
         audio_roles=req.audio_roles,
-        llm_base_url=req.llm_base_url,
+        llm_base_url=(
+            req.llm_base_url
+            or ("comfy://native" if PROMPT_REWRITER_BACKEND == "comfy" else None)
+        ),
         llm_model=req.llm_model,
         llm_api_key=req.llm_api_key,
     )

@@ -12,6 +12,7 @@ from huggingface_hub import hf_hub_download
 WORKSPACE = Path(os.environ.get("FACADE_WORKSPACE", "/workspace/facade"))
 MODELS = WORKSPACE / "models"
 REWRITER = WORKSPACE / "rewriter-models"
+PROMPT_REWRITER_BACKEND = os.environ.get("H3_PROMPT_REWRITER_BACKEND", "comfy").strip().lower()
 
 
 def select_text_encoder() -> str:
@@ -61,6 +62,19 @@ MODEL_FILES = [
     ),
 ]
 
+COMFY_REWRITER_FILES = [
+    (
+        "kozak23/MiniMax-H3-Prompt-Rewriter-Qwen3.5-9B-FL2VA-REF2VA-Heretic-ARA_int8_convrot-ComfyUI",
+        "MiniMax-H3-Prompt-Rewriter-Qwen3.5-9B-FL2VA-Heretic-ARA-int8_convrot.safetensors",
+        MODELS / "text_encoders",
+    ),
+    (
+        "kozak23/MiniMax-H3-Prompt-Rewriter-Qwen3.5-9B-FL2VA-REF2VA-Heretic-ARA_int8_convrot-ComfyUI",
+        "MiniMax-H3-Prompt-Rewriter-Qwen3.5-9B-Ref2VA-Heretic-ARA-int8_convrot.safetensors",
+        MODELS / "text_encoders",
+    ),
+]
+
 REWRITER_FILES = [
     "MiniMax-H3-Prompt-Rewriter-Qwen3.8-27B-Ref2VA-Q5_K_M.gguf",
     "mmproj-MiniMax-H3-Prompt-Rewriter-Qwen3.8-27B-Ref2VA-F16.gguf",
@@ -86,12 +100,16 @@ def link_download(repo: str, filename: str, target_dir: Path) -> None:
 def main() -> None:
     for repo, filename, target_dir in MODEL_FILES:
         link_download(repo, filename, target_dir)
-    for filename in REWRITER_FILES:
-        link_download(
-            "pytraveler/MiniMax-H3-Prompt-Rewriter-Qwen3.8-27B-Ref2VA-GGUF",
-            filename,
-            REWRITER,
-        )
+    if PROMPT_REWRITER_BACKEND == "llama":
+        for filename in REWRITER_FILES:
+            link_download(
+                "pytraveler/MiniMax-H3-Prompt-Rewriter-Qwen3.8-27B-Ref2VA-GGUF",
+                filename,
+                REWRITER,
+            )
+    else:
+        for repo, filename, target_dir in COMFY_REWRITER_FILES:
+            link_download(repo, filename, target_dir)
     for repo, filename in CREATIVE_FILES:
         link_download(repo, filename, REWRITER)
 

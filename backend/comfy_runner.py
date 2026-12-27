@@ -779,3 +779,48 @@ async def submit_and_wait(
                         return outputs
             await asyncio.sleep(2.0)
     raise TimeoutError(f"ComfyUI prompt {prompt_id} timed out after {timeout_sec}s")
+
+
+async def submit_text_and_wait(
+    graph: dict[str, Any],
+    output_node: str,
+    timeout_sec: float = 300.0,
+    comfy_url: Optional[str] = None,
+) -> str:
+    """Run a native ComfyUI text-generation graph and return its string output."""
+    base = (comfy_url or COMFY_URLS[0]).rstrip("/")
+    client_id = str(uuid.uuid4())
+    async with httpx.AsyncClient(timeout=30.0) as client:
+        response = await client.post(f"{base}/prompt", json={"prompt": graph, "client_id": client_id})
+        if response.status_code != 200:
+            raise RuntimeError(f"ComfyUI rejected text prompt ({response.status_code}): {response.text}")
+        prompt_id = response.json()["prompt_id"]
+
+    deadline = time.monotonic() + timeout_sec
+    async with httpx.AsyncClient(timeout=15.0) as client:
+        while time.monotonic() < deadline:
+            response = await client.get(f"{base}/history/{prompt_id}")
+            if response.status_code == 200:
+                data = response.json()
+                if prompt_id in data:
+                    entry = data[prompt_id]
+                    status = entry.get("status", {})
+                    if status.get("status_str") == "error":
+                        raise RuntimeError(f"ComfyUI text generation error: {json.dumps(status.get('messages', []))}")
+                    node_output = entry.get("outputs", {}).get(output_node, {})
+                    for key in ("text", "generated_text", "strings", "result"):
+                        value = node_output.get(key)
+                        if isinstance(value, str) and value.strip():
+                            return value.strip()
+                        if isinstance(value, list):
+                            for item in value:
+                                if isinstance(item, str) and item.strip():
+                                    return item.strip()
+                    for value in node_output.values():
+                        if isinstance(value, list):
+                            for item in value:
+                                if isinstance(item, str) and item.strip():
+                                    return item.strip()
+                    raise RuntimeError(f"ComfyUI text node completed without text output: {json.dumps(node_output)}")
+            await asyncio.sleep(1.0)
+    raise TimeoutError(f"ComfyUI text prompt {prompt_id} timed out after {timeout_sec}s")

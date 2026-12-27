@@ -1,6 +1,6 @@
 # Facade Studios
 
-Facade Studios is a local-first production interface for MiniMax H3 video generation. ComfyUI does the rendering; Facade handles projects, references, prompts, takes, continuation, overnight queues, and backups without making you live inside a node graph.
+Facade Studios is a local-first production interface for MiniMax H3 video generation. ComfyUI does the rendering; Facade handles projects, references, prompts, takes, continuation, overnight queues, and backups without making you live inside a node graph. Prompt AI defaults to Kozak23's native ComfyUI Qwen3.5 9B Heretic INT8 rewriters, selecting the FL2VA or Ref2VA checkpoint to match the shot; set `H3_PROMPT_REWRITER_BACKEND=llama` to retain the older 27B llama.cpp service path.
 
 The repository is a public snapshot of the working GB10 studio. Model weights, rendered clips, project data, credentials, and Hugging Face bucket contents are deliberately not included.
 
@@ -21,12 +21,12 @@ Facade Studios has been tested and confirmed working end-to-end on:
 - YOLO mode for loading a long prompt list and letting a one-take-per-shot chain run unattended.
 - Retry that resumes the failed YOLO shot and then continues through the remaining chain.
 - A project-wide direction field injected before each shot prompt and before prompt expansion.
-- A local multimodal H3 prompt rewriter powered by the Qwen3.8 27B Ref2VA GGUF.
+- A local multimodal H3 prompt rewriter powered by Kozak23's native ComfyUI Qwen3.5 9B Heretic INT8 checkpoints (FL2VA / Ref2VA), with optional fallback to the older Qwen3.8 27B Ref2VA GGUF service (`H3_PROMPT_REWRITER_BACKEND=llama`).
 - A Markdown-backed LoRA catalog with space-free common names, mandatory prompt keywords, and per-LoRA default strengths (`0.0`–`2.0`). See [LORA_CATALOG.example.md](LORA_CATALOG.example.md) for the exact format to place at `/workspace/h3.user.data/lora/LORA_CATALOG.md`. YOLO lists can select one or more inline with `prompt/////CommonA,CommonB`; unknown names are skipped without stopping the chain.
 - Per-shot LoRA selection and a reusable browser-side reference-image library.
 - A persisted live elapsed timer on the take that is actually rendering.
 - Audio chunk playback at the shot level, reference-audio preservation instructions, and overlapping continuation.
-- Incremental Hugging Face bucket backup after generation batches, plus full-Studio **Sync Now** backup.
+- Non-destructive Hugging Face bucket Push, Pull, and Two-Way Sync via `huggingface_hub`'s `sync_bucket` engine (the same engine behind `hf sync`), including incremental backup after generation batches.
 - Persistent projects and a clickable running-job indicator.
 - Top-level Shot Studio, Track Splitting, Outputs & Queue, and Project Settings workspaces.
 - Multiline handwritten shot prompts and one complete editable refined H3 prompt document.
@@ -74,10 +74,10 @@ The installer packages only the application source and sends it over SSH. On the
 
 1. Installs the Python backend dependencies without replacing the image's existing CUDA-enabled PyTorch.
 2. Installs or reuses ComfyUI and the H3 custom nodes.
-3. Downloads the H3 diffusion model, architecture-appropriate text encoder (`nvfp4_awq` on Blackwell `sm_100+` / GB10; `int8_convrot` on Hopper/Ada/Ampere such as H200, H100, L40S, and A100; override with `H3_TEXT_ENCODER`), video/audio VAEs, and spatial latent upscaler.
-4. Auto-detects CPU architecture (`arm64` / `x64`) and CUDA major version (`12.8` / `13.5`) to download the matching CUDA `llama.cpp` runtime and the Q5 H3 Ref2VA prompt-rewriter model.
+3. Downloads the H3 diffusion model, architecture-appropriate text encoder (`nvfp4_awq` on Blackwell `sm_100+` / GB10; `int8_convrot` on Hopper/Ada/Ampere such as H200, H100, L40S, and A100; override with `H3_TEXT_ENCODER`), video/audio VAEs, spatial latent upscaler, and (by default) Kozak23's native ComfyUI Qwen3.5 9B Heretic INT8 prompt rewriters (FL2VA and Ref2VA).
+4. Auto-detects CPU architecture (`arm64` / `x64`) and CUDA major version (`12.8` / `13.5`) to download the matching CUDA `llama.cpp` runtime and Gemma 3 4B creative expander model (plus the legacy Q5 H3 Ref2VA 27B prompt-rewriter model only when `H3_PROMPT_REWRITER_BACKEND=llama`).
 5. Builds the React frontend.
-6. Registers the prompt rewriter (pinned to GPU 0), ComfyUI (enabling `--highvram` automatically for unified-memory or `>= 64 GB` VRAM GPUs; on multi-GPU hosts, automatically spawns one pinned ComfyUI worker per GPU on ports `8188`, `8189`, … and exports `H3_COMFY_URLS`; override with `H3_COMFY_VRAM_FLAG`), and Facade backend as Supervisor services.
+6. Registers ComfyUI (enabling `--highvram` automatically for unified-memory or `>= 64 GB` VRAM GPUs; on multi-GPU hosts, automatically spawns one pinned ComfyUI worker per GPU on ports `8188`, `8189`, … and exports `H3_COMFY_URLS`; override with `H3_COMFY_VRAM_FLAG`), the creative expander, the optional legacy 27B prompt rewriter (`autostart=true` only when `H3_PROMPT_REWRITER_BACKEND=llama`), and Facade backend as Supervisor services.
 7. Runs the Studio on remote port 7860 and opens a private local SSH tunnel to it.
 
 Large model assets are cached under `/workspace`, so rerunning the installer reuses completed downloads. All user-owned files live together in one unified folder:
@@ -275,8 +275,8 @@ In Facade's settings, enter the bucket as:
 username/bucket
 ```
 
-The Studio supplies the `hf://buckets/` prefix. **Sync Now** backs up the complete Studio data tree, including project JSON, assets, and rendered video clips. Completed generation batches also trigger an incremental backup when bucket sync is configured.
+The Studio supplies the `hf://buckets/` prefix and syncs via `huggingface_hub`'s `HfApi.sync_bucket` (the same non-destructive engine behind `hf sync`). **Push**, **Pull**, and **Two-Way Sync** keep local and remote files intact without deleting files from either side; Two-Way Sync pulls strictly newer remote updates without overwriting newer size-changed local edits, then pushes local updates back. Completed generation batches also trigger an incremental backup when bucket sync is configured.
 
 ## Upstream projects and models
 
-Facade Studios orchestrates ComfyUI, community H3 nodes, MiniMax H3 weights, the TriPRISM TurboFusion finetune, and the LightX2V/pytraveler H3 prompt rewriter. Those projects and model files retain their own licenses and terms. Review and accept the applicable upstream terms before downloading or using them.
+Facade Studios orchestrates ComfyUI, community H3 nodes, MiniMax H3 weights, the TriPRISM TurboFusion finetune, and the Kozak23/LightX2V/pytraveler H3 prompt rewriters. Those projects and model files retain their own licenses and terms. Review and accept the applicable upstream terms before downloading or using them.

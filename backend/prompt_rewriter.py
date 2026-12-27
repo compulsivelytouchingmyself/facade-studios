@@ -17,6 +17,14 @@ from models import ShotSections
 
 logger = logging.getLogger(__name__)
 
+COMFY_REWRITER_REPO = "kozak23/MiniMax-H3-Prompt-Rewriter-Qwen3.5-9B-FL2VA-REF2VA-Heretic-ARA_int8_convrot-ComfyUI"
+COMFY_REWRITER_FL2VA = "MiniMax-H3-Prompt-Rewriter-Qwen3.5-9B-FL2VA-Heretic-ARA-int8_convrot.safetensors"
+COMFY_REWRITER_REF2VA = "MiniMax-H3-Prompt-Rewriter-Qwen3.5-9B-Ref2VA-Heretic-ARA-int8_convrot.safetensors"
+
+
+def comfy_rewriter_model(task: str) -> str:
+    return COMFY_REWRITER_REF2VA if task == "ref2av" else COMFY_REWRITER_FL2VA
+
 REF2AV_SYSTEM_PROMPT = """You are a professional MiniMax-H3 full-reference prompt rewriter for joint video-and-audio generation.
 
 Rewrite the user's request using the supplied effective duration, aspect ratio, and ordered reference assets. References may include pictures, videos, and audio tracks. Return only the final production-ready prompt. Do not include explanations, Markdown, notes, generation parameters, or any text outside the required six sections.
@@ -65,6 +73,19 @@ _SECTION_HEADING_RE = re.compile(
     flags=re.IGNORECASE,
 )
 
+_BASE_SECTION_NAMES = (
+    "integrated_multimodal_description",
+    "overall_soundscape",
+    "non_diegetic_music",
+)
+
+_BASE_SECTION_HEADING_RE = re.compile(
+    r"^(integrated[ _-]+multimodal[ _-]+description|"
+    r"overall[ _-]+soundscape|non[ _-]+diegetic[ _-]+music)"
+    r"\s*:\s*(.*)$",
+    flags=re.IGNORECASE,
+)
+
 _WRAPPING_QUOTE_PAIRS = (("\"", "\""), ("'", "'"), ("“", "”"), ("‘", "’"))
 
 
@@ -79,6 +100,97 @@ def compile_sections_to_prompt(sections: ShotSections) -> str:
         f"non_diegetic_music:\n{sections.non_diegetic_music.strip() or 'N/A'}",
     ]
     return "\n\n".join(parts)
+
+
+def compile_base_sections_to_prompt(sections: ShotSections) -> str:
+    """Assemble the 3 canonical H3 base (T2AV/I2AV/FL2AV/L2AV) sections."""
+    parts = [
+        f"integrated_multimodal_description:\n{sections.detailed_description.strip()}",
+        f"overall_soundscape:\n{sections.overall_soundscape.strip() or 'N/A'}",
+        f"non_diegetic_music:\n{sections.non_diegetic_music.strip() or 'N/A'}",
+    ]
+    return "\n\n".join(parts)
+
+
+def _parse_base_prompt(text: str) -> Optional[ShotSections]:
+    """Parse a 3-section H3 base prompt, tolerating harmless heading style variations."""
+    buckets: dict[str, list[str]] = {key: [] for key in _BASE_SECTION_NAMES}
+    current: Optional[str] = None
+    current_index = -1
+    seen: set[str] = set()
+    for line in text.splitlines():
+        stripped = line.strip()
+        heading_candidate = stripped.replace("**", "").replace("__", "").strip()
+        match = _BASE_SECTION_HEADING_RE.fullmatch(heading_candidate)
+        matched: Optional[str] = None
+        remainder = ""
+        if match:
+            normalized = re.sub(r"[ -]+", "_", match.group(1).lower())
+            matched_index = _BASE_SECTION_NAMES.index(normalized)
+            if normalized not in seen and matched_index > current_index:
+                matched = normalized
+                remainder = match.group(2).strip()
+        if matched is not None:
+            current = matched
+            current_index = _BASE_SECTION_NAMES.index(matched)
+            seen.add(matched)
+            if remainder:
+                buckets[current].append(remainder)
+        elif current is not None:
+            buckets[current].append(line)
+
+    detailed = "\n".join(buckets["integrated_multimodal_description"]).strip()
+    if not detailed:
+        return None
+    return ShotSections(
+        detailed_description=detailed,
+        overall_soundscape="\n".join(buckets["overall_soundscape"]).strip() or "N/A",
+        non_diegetic_music="\n".join(buckets["non_diegetic_music"]).strip() or "N/A",
+    )
+
+
+def build_comfy_rewriter_graph(
+    model: str,
+    system: str,
+    user_msg: str,
+    picture_paths: list[str],
+    *,
+    stage_fn=None,
+) -> tuple[dict[str, dict[str, object]], str]:
+    """Build a ComfyUI API graph using CLIPLoader(minimax) -> TextGenerateV2 -> PreviewAny."""
+    if stage_fn is None:
+        from comfy_runner import stage_file_to_comfy_input
+
+        def stage_fn(path: str) -> str:
+            return stage_file_to_comfy_input(path, "prompt-rewriter")
+
+    graph: dict[str, dict[str, object]] = {
+        "1": {
+            "class_type": "CLIPLoader",
+            "inputs": {"clip_name": model, "type": "minimax", "device": "default"},
+        },
+    }
+    text_inputs: dict[str, object] = {
+        "clip": ["1", 0],
+        "prompt": user_msg,
+        "max_length": 4096,
+        "sampling_mode": "off",
+        "thinking": False,
+        "use_default_template": True,
+        "mtp": "off",
+        "system_prompt": system,
+    }
+    for idx, path in enumerate(picture_paths[:50], start=1):
+        relative = stage_fn(path)
+        node_id = str(idx + 1)
+        graph[node_id] = {"class_type": "LoadImage", "inputs": {"image": relative}}
+        text_inputs[f"images.image{idx}"] = [node_id, 0]
+
+    text_node_id = str(len(graph) + 1)
+    graph[text_node_id] = {"class_type": "TextGenerateV2", "inputs": text_inputs}
+    output_node_id = str(len(graph) + 1)
+    graph[output_node_id] = {"class_type": "PreviewAny", "inputs": {"source": [text_node_id, 0]}}
+    return graph, output_node_id
 
 
 def parse_prompt_to_sections(text: str) -> ShotSections:
@@ -355,40 +467,81 @@ async def rewrite_prompt(
         headers = {"Content-Type": "application/json"}
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
-        user_content: list[dict[str, object]] = [{"type": "text", "text": user_msg}]
-        for idx, path in enumerate(picture_paths, start=1):
-            try:
-                user_content.append({"type": "text", "text": f"<Picture {idx}>:"})
-                user_content.append({"type": "image_url", "image_url": {"url": _image_data_url(path)}})
-            except Exception as exc:
-                logger.warning("Could not attach picture %s to prompt rewrite: %s", path, exc)
         try:
-            async with httpx.AsyncClient(timeout=180.0) as client:
-                resp = await client.post(
-                    f"{base_url.rstrip('/')}/chat/completions",
-                    headers=headers,
-                    json={
-                        "model": model,
-                        "messages": [
-                            {"role": "system", "content": system},
-                            {"role": "user", "content": user_content},
-                        ],
-                        "temperature": 0.45,
-                        "max_tokens": 4096,
-                        "chat_template_kwargs": {"enable_thinking": False},
-                    },
+            if base_url.startswith("comfy://"):
+                from comfy_runner import COMFY_URLS, submit_text_and_wait
+
+                model = comfy_rewriter_model(task)
+                graph, output_node = build_comfy_rewriter_graph(
+                    model=model,
+                    system=system,
+                    user_msg=user_msg,
+                    picture_paths=picture_paths,
                 )
-                resp.raise_for_status()
-                content = _clean_model_output(resp.json()["choices"][0]["message"]["content"].strip())
-                sections = parse_prompt_to_sections(content)
-                if sections.subject_definitions and sections.summary and sections.detailed_description:
-                    sections = enforce_literal_dialogue(sections, dialogue)
-                    compiled = compile_sections_to_prompt(sections)
+                content = _clean_model_output(
+                    await submit_text_and_wait(graph, output_node, comfy_url=COMFY_URLS[0])
+                )
+            else:
+                user_content: list[dict[str, object]] = [{"type": "text", "text": user_msg}]
+                for idx, path in enumerate(picture_paths, start=1):
+                    try:
+                        user_content.append({"type": "text", "text": f"<Picture {idx}>:"})
+                        user_content.append({"type": "image_url", "image_url": {"url": _image_data_url(path)}})
+                    except Exception as exc:
+                        logger.warning("Could not attach picture %s to prompt rewrite: %s", path, exc)
+                async with httpx.AsyncClient(timeout=180.0) as client:
+                    resp = await client.post(
+                        f"{base_url.rstrip('/')}/chat/completions",
+                        headers=headers,
+                        json={
+                            "model": model,
+                            "messages": [
+                                {"role": "system", "content": system},
+                                {"role": "user", "content": user_content},
+                            ],
+                            "temperature": 0.45,
+                            "max_tokens": 4096,
+                            "chat_template_kwargs": {"enable_thinking": False},
+                        },
+                    )
+                    resp.raise_for_status()
+                    content = _clean_model_output(resp.json()["choices"][0]["message"]["content"].strip())
+            sections = parse_prompt_to_sections(content)
+            if sections.subject_definitions and sections.summary and sections.detailed_description:
+                sections = enforce_literal_dialogue(sections, dialogue)
+                compiled = compile_sections_to_prompt(sections)
+                if audio_roles:
+                    compiled = enforce_exclusive_audio(compiled, len(audio_roles))
+                    sections = parse_prompt_to_sections(compiled)
+                return sections, compiled, "llm"
+            if task != "ref2av":
+                base_sections = _parse_base_prompt(content)
+                if base_sections is not None:
+                    base_sections = enforce_literal_dialogue(base_sections, dialogue)
                     if audio_roles:
-                        compiled = enforce_exclusive_audio(compiled, len(audio_roles))
-                        sections = parse_prompt_to_sections(compiled)
-                    return sections, compiled, "llm"
+                        base_sections.overall_soundscape = "N/A"
+                        base_sections.non_diegetic_music = AUDIO_EXCLUSIVE_TEXT
+                    compiled = compile_base_sections_to_prompt(base_sections)
+                    return base_sections, compiled, "llm"
         except Exception as exc:
+            fallback_url = os.environ.get("H3_LLM_BASE_URL", "").strip()
+            if base_url.startswith("comfy://") and fallback_url.startswith(("http://", "https://")):
+                logger.warning("Native Comfy prompt rewriter failed; trying the server fallback: %s", exc)
+                return await rewrite_prompt(
+                    idea=idea,
+                    dialogue=dialogue,
+                    task=task,
+                    duration_sec=duration_sec,
+                    aspect_ratio=aspect_ratio,
+                    mode=mode,
+                    overlap_frames=overlap_frames,
+                    picture_roles=picture_roles,
+                    picture_paths=picture_paths,
+                    audio_roles=audio_roles,
+                    llm_base_url=fallback_url,
+                    llm_model=llm_model,
+                    llm_api_key=llm_api_key,
+                )
             logger.warning("H3 prompt rewriter unavailable; using structured fallback: %s", exc)
 
     sections = build_deterministic_ref2av(
