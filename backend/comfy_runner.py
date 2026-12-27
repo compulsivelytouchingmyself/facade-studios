@@ -352,6 +352,9 @@ def build_h3_workflow_graph(
     continuation_video_rel: Optional[str] = None,
     overlap_frames: int = 39,
     audio_loader_type: str = "VHS_LoadAudioUpload",
+    use_latent_upscale: bool = True,
+    latent_upscale_megapixels: float = 1.5,
+    latent_upscale_sharpness: int = 1,
 ) -> dict[str, Any]:
     """Construct a headless ComfyUI API workflow graph for MiniMax-H3 REF2AV."""
     g: dict[str, Any] = {}
@@ -538,9 +541,32 @@ def build_h3_workflow_graph(
         "latent_image": latent_out,
     })
 
-    # 5. Decode & Save MP4
-    v_decode = add("VAEDecode", {"samples": [adv_sampler, 0], "vae": [vvae_node, 0]})
-    a_decode = add("VAEDecodeAudio", {"samples": [adv_sampler, 0], "vae": [avae_node, 0]})
+    # 5. Optional learned H3 spatial upscale on the joint AV latent. This is
+    # the official T8 GPU path; placing it before VAE decode avoids falling
+    # back to a CPU pixel-space resize and preserves the audio latent exactly.
+    final_latent: list[Any] = [adv_sampler, 0]
+    source_megapixels = (width * height) / 1_000_000.0
+    if use_latent_upscale and float(latent_upscale_megapixels) > source_megapixels * 1.01:
+        latent_upscale = add("MiniMaxH3LatentUpscale2DT8", {
+            "av_latent": final_latent,
+            "model_name": "minimax_h3_latent_upscaler_2d_conv_v1_fp16.safetensors",
+            "sharpness": max(1, min(6, int(latent_upscale_sharpness))),
+            "size_mode": "target_megapixels",
+            "scale_by": 2.0,
+            "target_megapixels": float(latent_upscale_megapixels),
+            "target_width": width,
+            "target_height": height,
+            "aspect_policy": "preserve_source",
+            "max_anisotropy": 1.05,
+            "precision": "fp16",
+            "chunk_frames": 8,
+            "release_policy": "keep_loaded",
+        })
+        final_latent = [latent_upscale, 0]
+
+    # 6. Decode & Save MP4
+    v_decode = add("VAEDecode", {"samples": final_latent, "vae": [vvae_node, 0]})
+    a_decode = add("VAEDecodeAudio", {"samples": final_latent, "vae": [avae_node, 0]})
     add("VHS_VideoCombine", {
         "images": [v_decode, 0],
         "audio": [a_decode, 0],

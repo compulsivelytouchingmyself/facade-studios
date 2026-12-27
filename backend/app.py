@@ -615,6 +615,9 @@ async def _render_single_shot(
                 continuation_video_rel=cont_rel,
                 overlap_frames=shot.overlap_frames,
                 audio_loader_type=audio_loader_type,
+                use_latent_upscale=shot.use_latent_upscale,
+                latent_upscale_megapixels=shot.latent_upscale_megapixels,
+                latent_upscale_sharpness=shot.latent_upscale_sharpness,
             )
             outputs = await submit_and_wait(graph, comfy_url=comfy_url)
             out_src = outputs[0]
@@ -735,6 +738,7 @@ async def _run_yolo_batch(
             try:
                 sections, compiled, source = await rewrite_prompt(
                     idea=_with_project_prompt(proj, idea),
+                    dialogue=shot.dialogue,
                     task="ref2av",
                     duration_sec=shot.duration_sec,
                     aspect_ratio=shot.aspect_ratio,
@@ -1818,6 +1822,7 @@ async def api_creative_expand_prompt(req: CreativeExpandRequest):
         await _ensure_creative_expander_ready()
         expanded = await creative_expand_prompt(
             idea=req.idea,
+            dialogue=req.dialogue,
             project_prompt=project_prompt,
             previous_prompt=previous_prompt,
             duration_sec=req.duration_sec,
@@ -1849,6 +1854,7 @@ async def api_rewrite_prompt(req: RewritePromptRequest):
             _with_project_prompt(project, req.idea)
             if project else req.idea
         ),
+        dialogue=req.dialogue,
         task=req.task,
         duration_sec=req.duration_sec,
         aspect_ratio=req.aspect_ratio,

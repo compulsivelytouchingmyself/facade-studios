@@ -31,7 +31,7 @@ non_diegetic_music:
 
 Use <Subject N>, <Picture N>, <Video N>, and <Audio N> consistently. Preserve every supplied <Picture N>, <Video N>, and <Audio N> label exactly."""
 
-SPEECH_FORMAT_RULE = """Only literal words intended to be spoken may appear in quotation marks, and every spoken line must be explicitly attributed as <Subject N> says: <d>[Language] words</d>. Never quote camera direction, project direction, staging, appearance, mood, lyrics that merely exist in a supplied soundtrack, or the complete response. When no new dialogue is requested, state that there is no spoken dialogue."""
+SPEECH_FORMAT_RULE = """The separately labeled Literal dialogue field is the only source of newly spoken words. Every supplied dialogue line must be preserved verbatim, retain its intentional quotation marks, and be explicitly attributed as <Subject 1> says: <d>[English] \"words\"</d>. Never convert scene description, camera direction, project direction, staging, appearance, mood, or lyrics that merely exist in a supplied soundtrack into speech. Never invent dialogue. When no literal dialogue is supplied, state that there is no spoken dialogue."""
 
 AUDIO_MASTER_RULE = """When one or more supplied audio references are identified as the music track or soundtrack, treat them as locked audio masters. Mark them fully_copy and explicitly require exact preservation of the supplied waveform, timing, duration, mix, dynamics, vocals, instrumentation, and silence. The target audio must contain only the supplied master audio: do not generate, layer, replace, remix, extend, enhance, duck, or add dialogue, vocals, ambience, room tone, Foley, sound effects, or additional music. Set overall_soundscape to N/A and state the exclusive reuse rule again in non_diegetic_music."""
 
@@ -141,6 +141,12 @@ def _clean_model_output(content: str) -> str:
     # Small models sometimes ignore "no quotes around the whole response".
     # Remove only a matching pair around the complete response. Literal
     # dialogue and quotation marks inside the response remain untouched.
+    return strip_wrapping_quotes(cleaned)
+
+
+def strip_wrapping_quotes(value: str) -> str:
+    """Strip quote pairs enclosing a complete value while preserving inner quotes."""
+    cleaned = value.strip()
     changed = True
     while changed and len(cleaned) >= 2:
         changed = False
@@ -150,6 +156,36 @@ def _clean_model_output(content: str) -> str:
                 changed = True
                 break
     return cleaned
+
+
+def dialogue_lines(dialogue: str) -> list[str]:
+    """Return nonblank dialogue lines without user-supplied outer quote marks."""
+    cleaned = [strip_wrapping_quotes(line) for line in dialogue.splitlines()]
+    return [line for line in cleaned if line]
+
+
+def quote_dialogue(dialogue: str) -> str:
+    """Render the dedicated dialogue field as intentionally quoted verbatim lines."""
+    return "\n".join(f'"{line}"' for line in dialogue_lines(dialogue))
+
+
+def enforce_literal_dialogue(sections: ShotSections, dialogue: str) -> ShotSections:
+    """Make the dedicated dialogue box authoritative over any LLM improvisation."""
+    detailed = re.sub(
+        r"(?:<Subject\s+\d+>[^.\n]*?\b(?:says|asks|whispers|shouts)\s*:\s*)?<d>.*?</d>\.?",
+        "",
+        sections.detailed_description,
+        flags=re.DOTALL | re.IGNORECASE,
+    )
+    detailed = re.sub(r"[ \t]{2,}", " ", detailed).strip()
+    spoken = " ".join(
+        f'<Subject 1> says: <d>[English] "{line}"</d>.'
+        for line in dialogue_lines(dialogue)
+    )
+    sections.detailed_description = f"{detailed} {spoken}".strip()
+    if spoken and sections.overall_soundscape.lower().startswith("no spoken dialogue"):
+        sections.overall_soundscape = "Subtle natural room or environment ambience. No additional dialogue is invented."
+    return sections
 
 
 def split_prompt_context(idea: str) -> tuple[str, str]:
@@ -191,6 +227,7 @@ def build_deterministic_ref2av(
     picture_roles: list[str],
     audio_roles: list[str],
     project_direction: str = "",
+    dialogue: str = "",
 ) -> ShotSections:
     """Build a valid, production-ready 6-section H3 REF2AV prompt without an external LLM."""
     subj_lines = []
@@ -221,10 +258,11 @@ def build_deterministic_ref2av(
         f"Project-wide visual and tonal direction: {project_direction}\n\n"
         if project_direction else ""
     )
-    no_dialogue = bool(
-        re.search(r"\b(?:no|without)\s+(?:spoken\s+)?dialogue\b", project_direction, re.IGNORECASE)
-    )
     audio_tag = " + audio reuse" if audio_roles else ""
+    spoken_lines = dialogue_lines(dialogue)
+    dialogue_direction = " ".join(
+        f'<Subject 1> says: <d>[English] "{line}"</d>.' for line in spoken_lines
+    )
     if mode == "continue":
         overlap_sec = overlap_frames / 24.0
         summary = (
@@ -235,6 +273,7 @@ def build_deterministic_ref2av(
             f"{visual_direction}Cinematic lighting and color continuity matching the preceding shot.\n\n"
             f"[Shot 1] The camera continues seamlessly from the preceding motion over the first {overlap_sec:.2f}s. "
             f"At 00:{overlap_sec:05.2f}0, {idea.strip()} "
+            f"{dialogue_direction} "
             f"(Paced cleanly across {duration_sec:.2f} seconds as one unbroken take.)"
         )
     else:
@@ -245,6 +284,7 @@ def build_deterministic_ref2av(
         detailed = (
             f"{visual_direction}Cinematic lighting, naturalistic camera movement, and sharp detail.\n\n"
             f"[Shot 1] {idea.strip()} "
+            f"{dialogue_direction} "
             f"(Paced cleanly across {duration_sec:.2f} seconds.)"
         )
 
@@ -263,7 +303,7 @@ def build_deterministic_ref2av(
             "N/A"
             if audio_roles
             else "No spoken dialogue. Subtle natural room or environment ambience."
-            if no_dialogue
+            if not spoken_lines
             else "Subtle natural room or environment ambience. No additional dialogue is invented."
         ),
         non_diegetic_music=non_diegetic,
@@ -272,6 +312,7 @@ def build_deterministic_ref2av(
 
 async def rewrite_prompt(
     idea: str,
+    dialogue: str = "",
     task: str = "ref2av",
     duration_sec: float = 12.0,
     aspect_ratio: str = "16:9",
@@ -289,6 +330,7 @@ async def rewrite_prompt(
     picture_paths = picture_paths or []
     audio_roles = audio_roles or []
     project_direction, shot_request = split_prompt_context(idea)
+    quoted_dialogue = quote_dialogue(dialogue)
 
     base_url = (llm_base_url or os.environ.get("H3_LLM_BASE_URL", "")).strip()
     model = (llm_model or os.environ.get("H3_LLM_MODEL", "Qwen/Qwen2.5-14B-Instruct")).strip()
@@ -307,7 +349,8 @@ async def rewrite_prompt(
             f"Audios: {audio_roles}\n"
             f"Audio policy: {'The supplied audio is the exclusive locked master. Preserve it exactly and generate no other audio.' if audio_roles else 'Generate audio only as requested.'}\n"
             f"Project-wide direction (production constraint; never dialogue): {project_direction or 'N/A'}\n"
-            f"Shot request: {shot_request}"
+            f"Scene description (never dialogue): {shot_request}\n"
+            f"Literal dialogue (verbatim; quotation marks here are intentional):\n{quoted_dialogue or 'N/A'}"
         )
         headers = {"Content-Type": "application/json"}
         if api_key:
@@ -339,6 +382,7 @@ async def rewrite_prompt(
                 content = _clean_model_output(resp.json()["choices"][0]["message"]["content"].strip())
                 sections = parse_prompt_to_sections(content)
                 if sections.subject_definitions and sections.summary and sections.detailed_description:
+                    sections = enforce_literal_dialogue(sections, dialogue)
                     compiled = compile_sections_to_prompt(sections)
                     if audio_roles:
                         compiled = enforce_exclusive_audio(compiled, len(audio_roles))
@@ -355,6 +399,7 @@ async def rewrite_prompt(
         picture_roles=picture_roles,
         audio_roles=audio_roles,
         project_direction=project_direction,
+        dialogue=dialogue,
     )
     return sections, compile_sections_to_prompt(sections), "structured_template"
 
@@ -363,6 +408,7 @@ CREATIVE_EXPAND_SYSTEM_PROMPT = """You are a concise, visual film director expan
 Rules:
 - Output ONLY one tight cinematic paragraph (roughly 80 to 130 words). No markdown headers, no bullet points, no quotes around the whole response, no meta-commentary.
 - It is urgently critical that you do not use extra quotation marks. Quotation marks are permitted only to mark literal dialogue spoken by a character. Never quote camera direction, staging, project direction, visual description, or the complete response.
+- Expand only the scene description. Dialogue is supplied in a separate field; do not repeat, rewrite, embellish, or include it in your response.
 - Add concrete visual texture, lighting, atmosphere, subject blocking, micro-actions, lens feel, and camera movement.
 - Preserve any exact spoken words, lyrics, or on-screen text from the user's request verbatim—never invent extra dialogue or text.
 - If a previous shot prompt is provided, maintain visual and narrative continuity (especially for seamless continuations).
@@ -371,6 +417,7 @@ Rules:
 
 async def creative_expand_prompt(
     idea: str,
+    dialogue: str = "",
     project_prompt: str = "",
     previous_prompt: str = "",
     duration_sec: float = 12.0,
@@ -404,6 +451,8 @@ async def creative_expand_prompt(
         context_lines.append(f"Audio references: {', '.join(audio_roles)}")
     if lora_names:
         context_lines.append(f"Active style/LoRA cues: {', '.join(lora_names)}")
+    if dialogue_lines(dialogue):
+        context_lines.append("Separate literal dialogue exists and must not be repeated in the scene-description response.")
     context_lines.append(f"Shot idea to expand: {idea.strip()}")
 
     async with httpx.AsyncClient(timeout=60.0) as client:

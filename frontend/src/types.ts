@@ -65,6 +65,9 @@ export interface Shot {
   scheduler: string;
   model_name: string;
   use_sparse_attention: boolean;
+  use_latent_upscale?: boolean;
+  latent_upscale_megapixels?: number;
+  latent_upscale_sharpness?: number;
   loras: LoraConfig[];
   picture_asset_ids: string[];
   audio_asset_ids: string[];
@@ -72,6 +75,7 @@ export interface Shot {
   use_album_slice: boolean;
   sections: ShotSections;
   user_prompt: string;
+  dialogue?: string;
   raw_prompt: string;
   yolo_batch_id?: string;
   yolo_original_prompt?: string;

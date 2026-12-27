@@ -54,6 +54,15 @@ function stripWholePromptQuotes(value: string): string {
   return cleaned;
 }
 
+function quotedDialoguePreview(value: string): string {
+  return value
+    .split(/\r?\n/)
+    .map((line) => stripWholePromptQuotes(line))
+    .filter(Boolean)
+    .map((line) => `"${line}"`)
+    .join('\n');
+}
+
 function formatElapsed(startedAt?: string, now = Date.now()): string {
   if (!startedAt) return '00:00';
   const elapsed = Math.max(0, Math.floor((now - Date.parse(startedAt)) / 1000));
@@ -505,6 +514,7 @@ export default function App() {
         project_id: project.id,
         shot_id: activeShot.id,
         idea: promptIdea,
+        dialogue: activeShot.dialogue || '',
         duration_sec: activeShot.duration_sec,
         aspect_ratio: activeShot.aspect_ratio,
         mode: activeShot.mode,
@@ -542,6 +552,7 @@ export default function App() {
       const res = await api.rewritePrompt({
         project_id: project.id,
         idea: promptIdea,
+        dialogue: activeShot.dialogue || '',
         duration_sec: activeShot.duration_sec,
         aspect_ratio: activeShot.aspect_ratio,
         mode: activeShot.mode,
@@ -1753,6 +1764,45 @@ export default function App() {
                     </label>
                   </div>
 
+                  <div className="grid grid-cols-[1.4fr_1fr_1fr] gap-2 rounded border border-violet-500/25 bg-violet-950/15 p-2 text-xs">
+                    <label className="flex items-center gap-2 text-violet-100">
+                      <input
+                        type="checkbox"
+                        checked={activeShot.use_latent_upscale ?? true}
+                        onChange={(e) => updateActiveShot({ use_latent_upscale: e.target.checked })}
+                      />
+                      <span>
+                        <span className="block font-semibold">Official GPU latent upscaler</span>
+                        <span className="block text-[10px] font-normal text-zinc-400">T8 learned H3 model, before VAE decode</span>
+                      </span>
+                    </label>
+                    <label className="space-y-1">
+                      <span className="text-zinc-400">Upscale target</span>
+                      <select
+                        className="w-full rounded border border-zinc-800 bg-zinc-950 px-2 py-1"
+                        value={activeShot.latent_upscale_megapixels ?? 1.5}
+                        disabled={!(activeShot.use_latent_upscale ?? true)}
+                        onChange={(e) => updateActiveShot({ latent_upscale_megapixels: Number(e.target.value) })}
+                      >
+                        <option value={1.0}>1.0 MP</option>
+                        <option value={1.5}>1.5 MP</option>
+                        <option value={2.0}>2.0 MP</option>
+                        <option value={3.0}>3.0 MP</option>
+                      </select>
+                    </label>
+                    <label className="space-y-1">
+                      <span className="text-zinc-400">Sharpness tier</span>
+                      <select
+                        className="w-full rounded border border-zinc-800 bg-zinc-950 px-2 py-1"
+                        value={activeShot.latent_upscale_sharpness ?? 1}
+                        disabled={!(activeShot.use_latent_upscale ?? true)}
+                        onChange={(e) => updateActiveShot({ latent_upscale_sharpness: Number(e.target.value) })}
+                      >
+                        {[1, 2, 3, 4, 5, 6].map((tier) => <option key={tier} value={tier}>Tier {tier}</option>)}
+                      </select>
+                    </label>
+                  </div>
+
                   {project.album_url && activeShot.use_album_slice && (
                     <div className="rounded border border-zinc-800 bg-zinc-950/60 p-2 space-y-1.5">
                       <div className="flex items-center justify-between text-[11px] text-zinc-400">
@@ -1846,6 +1896,8 @@ export default function App() {
                   </div>
 
                   <div className="flex items-stretch gap-2">
+                    <label className="flex flex-1 flex-col gap-1 text-xs">
+                      <span className="text-zinc-400">Scene description</span>
                     <textarea
                       rows={7}
                       className="flex-1 resize-y bg-zinc-950 border border-zinc-800 rounded px-3 py-2 text-sm leading-6"
@@ -1856,6 +1908,7 @@ export default function App() {
                         updateActiveShot({ user_prompt: e.target.value });
                       }}
                     />
+                    </label>
                     <div className="flex flex-col gap-2 shrink-0">
                       <button
                         onClick={handleCreativeExpand}
@@ -1875,6 +1928,25 @@ export default function App() {
                       </button>
                     </div>
                   </div>
+
+                  <label className="block space-y-1 text-xs">
+                    <span className="flex items-center justify-between gap-2 text-zinc-400">
+                      <span>Dialogue <span className="text-zinc-600">(optional, one spoken line per line)</span></span>
+                      <span className="text-[10px] text-sky-300">Quotation marks are added automatically</span>
+                    </span>
+                    <textarea
+                      rows={4}
+                      className="w-full resize-y rounded border border-sky-500/25 bg-zinc-950 px-3 py-2 text-sm leading-6"
+                      placeholder={'I get off at the next station.\nThen I will see you there.'}
+                      value={activeShot.dialogue || ''}
+                      onChange={(e) => updateActiveShot({ dialogue: e.target.value })}
+                    />
+                    {!!activeShot.dialogue?.trim() && (
+                      <pre className="whitespace-pre-wrap rounded border border-zinc-800 bg-black/25 px-2.5 py-2 font-mono text-[11px] leading-5 text-zinc-300">
+                        {quotedDialoguePreview(activeShot.dialogue)}
+                      </pre>
+                    )}
+                  </label>
 
                   <label className="block space-y-1 text-xs">
                     <span className="flex items-center gap-2 text-zinc-400">

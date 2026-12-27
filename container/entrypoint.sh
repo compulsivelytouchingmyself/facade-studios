@@ -123,6 +123,7 @@ required = {
     "MiniMaxH3ReferenceToVideo",
     "EmptyMiniMaxH3LatentAV",
     "MiniMaxH3AddGuide",
+    "MiniMaxH3LatentUpscale2DT8",
 }
 with urllib.request.urlopen("http://127.0.0.1:8188/system_stats", timeout=2) as response:
     json.load(response)

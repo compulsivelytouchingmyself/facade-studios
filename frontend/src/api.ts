@@ -255,6 +255,7 @@ export const api = {
     project_id: string;
     shot_id?: string;
     idea: string;
+    dialogue?: string;
     previous_prompt?: string;
     duration_sec: number;
     aspect_ratio: string;
@@ -274,6 +275,7 @@ export const api = {
   rewritePrompt: (payload: {
     project_id: string;
     idea: string;
+    dialogue?: string;
     duration_sec: number;
     aspect_ratio: string;
     mode: 'cut' | 'continue';

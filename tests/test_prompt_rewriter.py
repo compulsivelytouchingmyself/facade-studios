@@ -9,7 +9,10 @@ from prompt_rewriter import (  # noqa: E402
     CREATIVE_EXPAND_SYSTEM_PROMPT,
     _clean_model_output,
     build_deterministic_ref2av,
+    dialogue_lines,
+    enforce_literal_dialogue,
     parse_prompt_to_sections,
+    quote_dialogue,
     split_prompt_context,
 )
 
@@ -71,3 +74,42 @@ def test_fallback_keeps_project_direction_out_of_shot_action_and_unquoted():
 def test_creative_expander_strongly_reserves_quotes_for_dialogue():
     assert "urgently critical" in CREATIVE_EXPAND_SYSTEM_PROMPT
     assert "only to mark literal dialogue" in CREATIVE_EXPAND_SYSTEM_PROMPT
+
+
+def test_dialogue_box_normalizes_and_quotes_each_spoken_line():
+    dialogue = '"Not yet."\nI will return.\n\n'
+    assert dialogue_lines(dialogue) == ["Not yet.", "I will return."]
+    assert quote_dialogue(dialogue) == '"Not yet."\n"I will return."'
+
+
+def test_fallback_keeps_dialogue_quoted_and_out_of_scene_description():
+    sections = build_deterministic_ref2av(
+        idea="The camera slowly dollies toward the rain-streaked window.",
+        dialogue='"Not yet."\nI will return.',
+        duration_sec=12.0,
+        mode="cut",
+        overlap_frames=39,
+        picture_roles=[],
+        audio_roles=[],
+    )
+
+    assert '<d>[English] "Not yet."</d>' in sections.detailed_description
+    assert '<d>[English] "I will return."</d>' in sections.detailed_description
+    assert "Not yet" not in sections.summary
+    assert sections.overall_soundscape.startswith("Subtle natural")
+
+
+def test_dialogue_box_overrides_llm_improvised_speech():
+    sections = parse_prompt_to_sections(
+        """Subject Definitions: <Subject 1> is the woman.
+Summary: [reference generation] A rainy room.
+Retention Analysis: <Subject 1>: fully_preserved
+Detailed Description: [Shot 1] She looks outside. <Subject 1> says: <d>[English] Made up words.</d>.
+Overall Soundscape: No spoken dialogue.
+Non Diegetic Music: N/A"""
+    )
+    enforced = enforce_literal_dialogue(sections, '"The real line."')
+
+    assert "Made up words" not in enforced.detailed_description
+    assert '<d>[English] "The real line."</d>' in enforced.detailed_description
+    assert not enforced.overall_soundscape.startswith("No spoken dialogue")

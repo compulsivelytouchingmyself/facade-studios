@@ -67,6 +67,9 @@ class Shot(BaseModel):
     scheduler: str = "beta57"
     model_name: str = "Sulphur3_10ErosMax_SingularityV2_TriPRISM_TurboFusion_realism_int8_convrot.safetensors"
     use_sparse_attention: bool = True
+    use_latent_upscale: bool = True
+    latent_upscale_megapixels: float = Field(default=1.5, ge=0.1, le=4.0)
+    latent_upscale_sharpness: int = Field(default=1, ge=1, le=6)
     loras: list[LoraConfig] = Field(default_factory=list)
     picture_asset_ids: list[str] = Field(default_factory=list)
     audio_asset_ids: list[str] = Field(default_factory=list)
@@ -74,6 +77,7 @@ class Shot(BaseModel):
     use_album_slice: bool = True
     sections: ShotSections = Field(default_factory=ShotSections)
     user_prompt: str = ""
+    dialogue: str = ""
     raw_prompt: str = ""
     yolo_batch_id: Optional[str] = None
     yolo_original_prompt: str = ""
@@ -175,6 +179,7 @@ class CreativeExpandRequest(BaseModel):
     project_id: Optional[str] = None
     shot_id: Optional[str] = None
     idea: str
+    dialogue: str = ""
     previous_prompt: str = ""
     duration_sec: float = 12.0
     aspect_ratio: str = "16:9 (Widescreen)"
@@ -189,6 +194,7 @@ class CreativeExpandRequest(BaseModel):
 class RewritePromptRequest(BaseModel):
     project_id: Optional[str] = None
     idea: str
+    dialogue: str = ""
     task: Literal["ref2av", "t2av", "i2av", "fl2av", "l2av"] = "ref2av"
     duration_sec: float = 12.0
     aspect_ratio: str = "16:9"

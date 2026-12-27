@@ -8,7 +8,30 @@ from backend.comfy_runner import (
     TEXT_ENCODER_INT8,
     TEXT_ENCODER_NVFP4,
     resolve_text_encoder_name,
+    build_h3_workflow_graph,
 )
+
+
+def _graph_with_upscale(enabled: bool):
+    return build_h3_workflow_graph(
+        prompt_text="A slow camera push toward the window.",
+        seed=123,
+        width=1024,
+        height=576,
+        frames=124,
+        steps=6,
+        sampler="lcm",
+        scheduler="beta57",
+        model_name="model.safetensors",
+        use_sparse_attention=False,
+        loras=[],
+        picture_rel_paths=[],
+        audio_rel_paths=[],
+        filename_prefix="tests/upscale",
+        use_latent_upscale=enabled,
+        latent_upscale_megapixels=1.5,
+        latent_upscale_sharpness=3,
+    )
 
 
 def test_text_encoder_prefers_nvfp4_on_blackwell(tmp_path: Path):
@@ -46,6 +69,31 @@ def test_text_encoder_env_override_wins(tmp_path: Path):
         )
         == "custom_encoder.safetensors"
     )
+
+
+def test_official_h3_latent_upscaler_is_wired_before_both_decoders():
+    graph = _graph_with_upscale(True)
+    upscale_id, upscale = next(
+        (node_id, node)
+        for node_id, node in graph.items()
+        if node["class_type"] == "MiniMaxH3LatentUpscale2DT8"
+    )
+    assert upscale["inputs"]["model_name"] == "minimax_h3_latent_upscaler_2d_conv_v1_fp16.safetensors"
+    assert upscale["inputs"]["target_megapixels"] == 1.5
+    assert upscale["inputs"]["sharpness"] == 3
+    assert upscale["inputs"]["release_policy"] == "keep_loaded"
+
+    decoders = [
+        node for node in graph.values()
+        if node["class_type"] in {"VAEDecode", "VAEDecodeAudio"}
+    ]
+    assert len(decoders) == 2
+    assert all(node["inputs"]["samples"] == [upscale_id, 0] for node in decoders)
+
+
+def test_h3_latent_upscaler_can_be_disabled_per_shot():
+    graph = _graph_with_upscale(False)
+    assert not any(node["class_type"] == "MiniMaxH3LatentUpscale2DT8" for node in graph.values())
 
 
 def test_offline_h3_worker_is_started_before_failure():
