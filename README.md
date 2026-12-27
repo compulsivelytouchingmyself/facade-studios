@@ -204,7 +204,7 @@ To also pull the H3 LoRA pack (and its `LORA_CATALOG.md`, if present) from `hf:/
 python3 -m manager update --extras
 ```
 
-It runs `hf sync hf://buckets/Quantumbraid/h3.lora /workspace/h3.user.data/lora` incrementally before relaunching, so only new or changed files are downloaded. Override the bucket with `H3_EXTRAS_BUCKET=username/bucket` if needed.
+It incrementally copies `hf://buckets/Quantumbraid/h3.lora` into `/workspace/h3.user.data/lora` through the Hugging Face Python filesystem API before relaunching, so it does not depend on which `hf` CLI variant is installed. Override the bucket with `H3_EXTRAS_BUCKET=username/bucket` if needed.
 
 Useful checks:
 

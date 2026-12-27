@@ -438,10 +438,12 @@ def sync_extras_bucket() -> None:
     bucket_src = _extras_bucket_uri()
     lora_dir = _extras_lora_dir()
     lora_dir.mkdir(parents=True, exist_ok=True)
-    hf_bin = shutil.which("hf") or "/venv/main/bin/hf"
     announce("extras", f"Syncing LoRAs from {bucket_src} -> {lora_dir}")
-    run([hf_bin, "sync", bucket_src, str(lora_dir)])
-    announce("extras", "Extras LoRA bucket sync completed.")
+    sys.path.insert(0, str(BACKEND_DIR))
+    from hf_bucket_sync import download_tree
+
+    stats = download_tree(bucket_src, lora_dir)
+    announce("extras", f"Extras LoRA bucket sync completed ({stats.copied} copied, {stats.skipped} unchanged).")
 
 
 def update(*, remote: str, branch: str | None, dry_run: bool, extras: bool = False) -> None:

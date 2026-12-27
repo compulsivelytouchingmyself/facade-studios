@@ -79,6 +79,7 @@ from lora_catalog import (
     upsert_catalog_entry,
     validate_common_name,
 )
+from hf_bucket_sync import bucket_uri, download_tree, upload_tree
 from prompt_rewriter import compile_sections_to_prompt, creative_expand_prompt, enforce_exclusive_audio, rewrite_prompt
 
 
@@ -102,6 +103,7 @@ stop_all_epoch: int = 0
 active_render_info: dict[str, str] = {"project_id": "", "shot_id": "", "take_id": "", "state": "idle"}
 assembly_status: dict[str, dict] = {}
 color_match_status: dict[str, dict] = {}
+hf_sync_lock = threading.Lock()
 
 
 def _now_iso() -> str:
@@ -331,26 +333,20 @@ def _probe_gpu_stats() -> Optional[dict]:
 
 
 def _resolve_hf_bucket_uri(target: str) -> str:
-    cleaned = target.strip()
-    if not cleaned:
-        raise ValueError("No Hugging Face bucket configured (e.g. hf://buckets/username/bucketname).")
-    if cleaned.startswith("hf://buckets/") or "/" in cleaned:
-        bucket_uri = cleaned if cleaned.startswith("hf://buckets/") else f"hf://buckets/{cleaned.lstrip('/')}"
-        return bucket_uri.rstrip("/")
-    raise ValueError("Bucket target must be hf://buckets/username/bucketname or username/bucketname")
+    return bucket_uri(target)
 
 
 def _sync_studio_to_hf(settings: Optional[StudioSettings] = None) -> StudioSettings:
     """Push the entire Studio project store using machine-wide backup settings."""
     settings = settings or load_studio_settings()
     bucket_dest = _resolve_hf_bucket_uri(settings.hf_sync_repo)
-    hf_bin = shutil.which("hf") or "/venv/main/bin/hf"
-    cmd = [hf_bin, "sync", str(PROJECTS_DIR), bucket_dest]
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
-    if proc.returncode != 0:
-        raise RuntimeError(proc.stderr.strip() or proc.stdout.strip() or f"hf sync exited {proc.returncode}")
+    with hf_sync_lock:
+        stats = upload_tree(PROJECTS_DIR, bucket_dest)
     settings.last_hf_sync_at = _now_iso()
-    settings.last_hf_sync_status = f"Pushed local projects to {bucket_dest}"
+    settings.last_hf_sync_status = (
+        f"Pushed local projects to {bucket_dest} "
+        f"({stats.copied} copied, {stats.skipped} unchanged)"
+    )
     return save_studio_settings(settings)
 
 
@@ -358,14 +354,13 @@ def _pull_studio_from_hf(settings: Optional[StudioSettings] = None) -> StudioSet
     """Restore projects into an empty or populated Studio without requiring a project first."""
     settings = settings or load_studio_settings()
     bucket_src = _resolve_hf_bucket_uri(settings.hf_sync_repo)
-    hf_bin = shutil.which("hf") or "/venv/main/bin/hf"
-    PROJECTS_DIR.mkdir(parents=True, exist_ok=True)
-    cmd = [hf_bin, "sync", bucket_src, str(PROJECTS_DIR)]
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
-    if proc.returncode != 0:
-        raise RuntimeError(proc.stderr.strip() or proc.stdout.strip() or f"hf sync pull exited {proc.returncode}")
+    with hf_sync_lock:
+        stats = download_tree(bucket_src, PROJECTS_DIR)
     settings.last_hf_sync_at = _now_iso()
-    settings.last_hf_sync_status = f"Restored projects from {bucket_src}"
+    settings.last_hf_sync_status = (
+        f"Restored projects from {bucket_src} "
+        f"({stats.copied} copied, {stats.skipped} unchanged)"
+    )
     return save_studio_settings(settings)
 
 
@@ -373,19 +368,15 @@ def _two_way_sync_studio_hf(settings: Optional[StudioSettings] = None) -> Studio
     """Non-destructive two-way sync: pull bucket -> local first, then push local -> bucket."""
     settings = settings or load_studio_settings()
     bucket_uri = _resolve_hf_bucket_uri(settings.hf_sync_repo)
-    hf_bin = shutil.which("hf") or "/venv/main/bin/hf"
-    PROJECTS_DIR.mkdir(parents=True, exist_ok=True)
-
-    pull_proc = subprocess.run([hf_bin, "sync", bucket_uri, str(PROJECTS_DIR)], capture_output=True, text=True, timeout=600)
-    if pull_proc.returncode != 0:
-        raise RuntimeError(pull_proc.stderr.strip() or pull_proc.stdout.strip() or f"hf sync pull exited {pull_proc.returncode}")
-
-    push_proc = subprocess.run([hf_bin, "sync", str(PROJECTS_DIR), bucket_uri], capture_output=True, text=True, timeout=600)
-    if push_proc.returncode != 0:
-        raise RuntimeError(push_proc.stderr.strip() or push_proc.stdout.strip() or f"hf sync push exited {push_proc.returncode}")
+    with hf_sync_lock:
+        pulled = download_tree(bucket_uri, PROJECTS_DIR)
+        pushed = upload_tree(PROJECTS_DIR, bucket_uri)
 
     settings.last_hf_sync_at = _now_iso()
-    settings.last_hf_sync_status = f"Two-way synced with {bucket_uri}"
+    settings.last_hf_sync_status = (
+        f"Two-way synced with {bucket_uri} "
+        f"({pulled.copied} restored, {pushed.copied} uploaded)"
+    )
     return save_studio_settings(settings)
 
 
