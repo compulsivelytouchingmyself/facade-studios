@@ -55,3 +55,28 @@ def test_empty_studio_restore_pulls_directly_into_projects(tmp_path: Path):
     finally:
         facade_app.STUDIO_SETTINGS_PATH = original_path
         facade_app.PROJECTS_DIR = original_projects
+
+
+def test_two_way_studio_sync_uses_safe_two_way_sync_tree(tmp_path: Path):
+    original_path = facade_app.STUDIO_SETTINGS_PATH
+    original_projects = facade_app.PROJECTS_DIR
+    facade_app.STUDIO_SETTINGS_PATH = tmp_path / "studio-settings.json"
+    facade_app.PROJECTS_DIR = tmp_path / "projects"
+    settings = StudioSettings(hf_sync_repo="owner/facade-backup")
+    try:
+        with patch.object(
+            facade_app,
+            "two_way_sync_tree",
+            return_value=(SyncStats(copied=2, skipped=1), SyncStats(copied=1, skipped=2)),
+        ) as sync_both:
+            result = facade_app._two_way_sync_studio_hf(settings)
+
+        sync_both.assert_called_once_with(
+            facade_app.PROJECTS_DIR, "hf://buckets/owner/facade-backup"
+        )
+        assert result.last_hf_sync_status == (
+            "Two-way synced with hf://buckets/owner/facade-backup (2 restored, 1 uploaded)"
+        )
+    finally:
+        facade_app.STUDIO_SETTINGS_PATH = original_path
+        facade_app.PROJECTS_DIR = original_projects

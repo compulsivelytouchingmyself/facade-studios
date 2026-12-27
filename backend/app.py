@@ -81,7 +81,7 @@ from lora_catalog import (
     upsert_catalog_entry,
     validate_common_name,
 )
-from hf_bucket_sync import bucket_uri, download_tree, upload_tree
+from hf_bucket_sync import bucket_uri, download_tree, two_way_sync_tree, upload_tree
 from prompt_rewriter import compile_sections_to_prompt, creative_expand_prompt, enforce_exclusive_audio, rewrite_prompt
 
 
@@ -371,8 +371,7 @@ def _two_way_sync_studio_hf(settings: Optional[StudioSettings] = None) -> Studio
     settings = settings or load_studio_settings()
     bucket_uri = _resolve_hf_bucket_uri(settings.hf_sync_repo)
     with hf_sync_lock:
-        pulled = download_tree(bucket_uri, PROJECTS_DIR)
-        pushed = upload_tree(PROJECTS_DIR, bucket_uri)
+        pulled, pushed = two_way_sync_tree(PROJECTS_DIR, bucket_uri)
 
     settings.last_hf_sync_at = _now_iso()
     settings.last_hf_sync_status = (
