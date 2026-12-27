@@ -208,6 +208,7 @@ export default function App() {
   const [yoloAutoAssemble, setYoloAutoAssemble] = useState(true);
   const [yoloImportSummary, setYoloImportSummary] = useState('');
   const [stoppingAll, setStoppingAll] = useState(false);
+  const [startingEngine, setStartingEngine] = useState<'h3' | 'prompt_rewriter' | 'creative_expander' | null>(null);
   const [assemblyProgress, setAssemblyProgress] = useState<AssemblyProgress | null>(null);
   const [cmStatus, setCmStatus] = useState<ColorMatchStatus | null>(null);
   const [cmSourceType, setCmSourceType] = useState<'assembled' | 'upload'>('assembled');
@@ -1128,6 +1129,23 @@ export default function App() {
     }
   };
 
+  const handleEngineClick = async (
+    engine: 'h3' | 'prompt_rewriter' | 'creative_expander',
+    online: boolean,
+  ) => {
+    setStartingEngine(engine);
+    try {
+      setErrorMsg(null);
+      if (!online) await api.startEngine(engine);
+      setStatus(await api.getStatus());
+    } catch (e: any) {
+      setErrorMsg(`Could not start ${engine.replace(/_/g, ' ')}: ${e.message}`);
+      try { setStatus(await api.getStatus()); } catch { /* preserve the start error */ }
+    } finally {
+      setStartingEngine(null);
+    }
+  };
+
   const handleJumpToRunningJob = async () => {
     const projectId = status?.active_render.project_id;
     const shotId = status?.active_render.shot_id;
@@ -1231,9 +1249,27 @@ export default function App() {
             <Square className="w-3 h-3 fill-current" />
             {stoppingAll ? 'Stopping…' : 'STOP ALL'}
           </button>
-          <div className={`px-2.5 py-1 rounded border ${status?.comfy.online ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300' : 'bg-rose-500/10 border-rose-500/30 text-rose-300'}`}>
-            H3 Engine: {status?.comfy.online ? 'Online' : 'Offline'}
-          </div>
+          {([
+            ['h3', 'H3', status?.engines?.h3?.online ?? status?.comfy.online ?? false, status?.engines?.h3?.error || status?.comfy.error],
+            ['prompt_rewriter', 'Prompt AI', status?.engines?.prompt_rewriter?.online ?? false, status?.engines?.prompt_rewriter?.error],
+            ['creative_expander', 'Creative', status?.engines?.creative_expander?.online ?? false, status?.engines?.creative_expander?.error],
+          ] as const).map(([engine, label, online, detail]) => (
+            <button
+              key={engine}
+              type="button"
+              onClick={() => handleEngineClick(engine, online)}
+              disabled={startingEngine !== null}
+              title={online ? `${label} is online. Click to refresh.` : `${detail || `${label} is offline.`} Click to start it.`}
+              className={`px-2.5 py-1 rounded border transition disabled:opacity-60 ${
+                online
+                  ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300 hover:bg-emerald-500/20'
+                  : 'bg-rose-500/10 border-rose-500/30 text-rose-300 hover:bg-rose-500/20'
+              }`}
+            >
+              {startingEngine === engine && <Loader2 className="mr-1 inline h-3 w-3 animate-spin" />}
+              {label}: {startingEngine === engine ? 'Startingâ€¦' : online ? 'Online' : 'Offline â€” Start'}
+            </button>
+          ))}
           {project && (
             <button
               onClick={handleAssemble}

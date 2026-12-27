@@ -28,6 +28,7 @@ FRONTEND_PID = STATE_DIR / "frontend.pid"
 DEFAULT_EXTRAS_BUCKET = "hf://buckets/Quantumbraid/h3.lora"
 SUPERVISOR_CONF_DIR = Path("/etc/supervisor/conf.d")
 CREATIVE_PORT = 8012
+H3_UPSCALER_NODE = "MiniMaxH3LatentUpscale2DT8"
 
 
 class ManagerError(RuntimeError):
@@ -219,6 +220,72 @@ def stop_services() -> RunningState:
     return state
 
 
+def comfy_supervisor_programs() -> list[str]:
+    """Return every source-install Comfy worker managed by Supervisor."""
+    if not shutil.which("supervisorctl"):
+        return []
+    result = subprocess.run(
+        ["supervisorctl", "status"], text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT
+    )
+    programs: list[str] = []
+    for line in (result.stdout or "").splitlines():
+        name = line.split(maxsplit=1)[0] if line.strip() else ""
+        if name == "comfyui-h3" or name.startswith("comfyui-h3-"):
+            programs.append(name)
+    return programs
+
+
+def refresh_h3_comfy_extension() -> bool:
+    """Fast-forward the T8 H3 node used by source installations."""
+    comfy_dir = Path(os.environ.get("H3_COMFY_DIR", "/workspace/ComfyUI")).expanduser()
+    extension = comfy_dir / "custom_nodes" / "comfyui-minimax-h3-audio-T8"
+    if not (extension / ".git").is_dir():
+        announce(
+            "comfy",
+            f"T8 extension is not a mutable Git checkout at {extension}; leaving immutable/container files intact.",
+        )
+        return False
+    dirty = captured(["git", "status", "--porcelain", "--untracked-files=no"], cwd=extension)
+    if dirty:
+        raise ManagerError(
+            "The T8 H3 custom node has tracked local changes; refusing to overwrite them:\n" + dirty
+        )
+    announce("comfy", f"Fast-forwarding H3 custom nodes in {extension}.")
+    run(["git", "pull", "--ff-only"], cwd=extension)
+    requirements = extension / "requirements.txt"
+    if requirements.is_file():
+        run([sys.executable, "-m", "pip", "install", "-r", str(requirements)])
+    return True
+
+
+def restart_comfy_workers(programs: list[str]) -> None:
+    if not programs:
+        announce("comfy", "No Supervisor-managed ComfyUI worker was found to restart.")
+        return
+    announce("comfy", f"Restarting ComfyUI workers: {', '.join(programs)}")
+    run(["supervisorctl", "restart", *programs])
+
+
+def wait_for_comfy_node(node_name: str = H3_UPSCALER_NODE, timeout: int = 180) -> None:
+    announce("comfy", f"Waiting for ComfyUI to register {node_name} on 127.0.0.1:8188.")
+    deadline = time.monotonic() + timeout
+    last_error = "not ready"
+    while time.monotonic() < deadline:
+        try:
+            with urllib.request.urlopen(
+                f"http://127.0.0.1:8188/object_info/{node_name}", timeout=3
+            ) as response:
+                payload = json.load(response)
+            if node_name not in payload:
+                raise ValueError(f"response did not contain {node_name}")
+            announce("comfy", f"ComfyUI registered {node_name} successfully.")
+            return
+        except (OSError, ValueError, urllib.error.URLError) as exc:
+            last_error = str(exc)
+            time.sleep(1)
+    raise ManagerError(f"ComfyUI did not register {node_name} within {timeout}s: {last_error}")
+
+
 def find_node_bin() -> Path:
     """Find Node/npm even when a non-login Vast SSH shell omits NVM from PATH."""
     candidates: list[Path] = []
@@ -395,12 +462,20 @@ def update(*, remote: str, branch: str | None, dry_run: bool, extras: bool = Fal
     announce("git", "Fetching the requested GitHub branch before downtime.")
     run(["git", "fetch", remote, branch])
     state = stop_services()
+    comfy_programs = comfy_supervisor_programs()
     restarted = False
+    comfy_restarted = False
     try:
         announce("git", "Fast-forwarding the working checkout.")
         run(["git", "merge", "--ff-only", f"{remote}/{branch}"])
         install_and_build()
         reconcile_supervisor_config()
+        refreshed_comfy = refresh_h3_comfy_extension()
+        if refreshed_comfy or comfy_programs:
+            restart_comfy_workers(comfy_programs)
+            comfy_restarted = bool(comfy_programs)
+            if comfy_programs:
+                wait_for_comfy_node()
         if extras:
             sync_extras_bucket()
         start_services(state)
@@ -411,6 +486,11 @@ def update(*, remote: str, branch: str | None, dry_run: bool, extras: bool = Fal
     finally:
         if not restarted:
             announce("recovery", "Update did not reach relaunch; attempting to bring the previous Studio service back.")
+            if comfy_programs and not comfy_restarted:
+                try:
+                    restart_comfy_workers(comfy_programs)
+                except Exception as exc:
+                    announce("recovery", f"ComfyUI relaunch attempt failed: {exc}")
             try:
                 start_services(state)
             except Exception as exc:  # best-effort recovery with visible error
@@ -428,6 +508,19 @@ def status() -> None:
         announce("status", "Frontend mode: compiled React served by FastAPI.")
 
 
+def repair_comfy() -> None:
+    """Refresh, restart, and prove the H3 Comfy extension independently."""
+    programs = comfy_supervisor_programs()
+    refresh_h3_comfy_extension()
+    restart_comfy_workers(programs)
+    if not programs:
+        raise ManagerError(
+            "No Supervisor-managed comfyui-h3 worker was found. Restart the container or ComfyUI process manually."
+        )
+    wait_for_comfy_node()
+    announce("done", f"ComfyUI is running with {H3_UPSCALER_NODE} registered.")
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="python3 -m manager", description="Facade Studios lifecycle manager")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -441,6 +534,7 @@ def build_parser() -> argparse.ArgumentParser:
         help=f"Also sync LoRAs (and LORA_CATALOG.md) from {DEFAULT_EXTRAS_BUCKET} into H3_LORA_DIR",
     )
     sub.add_parser("status", help="Show the managed Studio process state")
+    sub.add_parser("repair-comfy", help="Update/restart ComfyUI and verify the official H3 upscaler node")
     return parser
 
 
@@ -451,6 +545,8 @@ def main(argv: list[str] | None = None) -> int:
             update(remote=args.remote, branch=args.branch, dry_run=args.dry_run, extras=args.extras)
         elif args.command == "status":
             status()
+        elif args.command == "repair-comfy":
+            repair_comfy()
         return 0
     except (ManagerError, subprocess.CalledProcessError, OSError) as exc:
         announce("error", str(exc))

@@ -35,12 +35,13 @@ from comfy_runner import (
     build_h3_workflow_graph,
     comfy_health,
     comfy_object_info,
-    ensure_comfy_ready,
     extract_last_frame_ffmpeg,
     extract_tail_clip_ffmpeg,
     h3_continuation_frame_count,
+    h3_engine_health,
     h3_frame_count,
     interrupt_comfy,
+    ensure_h3_engine_ready,
     resolution_from_mp,
     slice_audio_ffmpeg,
     stage_file_to_comfy_input,
@@ -82,6 +83,9 @@ from prompt_rewriter import compile_sections_to_prompt, creative_expand_prompt, 
 
 
 logger = logging.getLogger(__name__)
+
+PROMPT_REWRITER_BASE_URL = os.environ.get("H3_LLM_BASE_URL", "http://127.0.0.1:8001/v1").rstrip("/")
+CREATIVE_BASE_URL = os.environ.get("H3_CREATIVE_LLM_BASE_URL", "http://127.0.0.1:8012/v1").rstrip("/")
 
 DATA_ROOT = Path(os.environ.get("H3_DATA_ROOT", "/workspace/h3.user.data")).expanduser()
 PROJECTS_DIR = DATA_ROOT / "projects"
@@ -465,7 +469,7 @@ async def _render_single_shot(
     """Render queued take(s) for one shot on `comfy_url`; supports parallel per-take workers."""
     if job_epoch is not None and job_epoch != stop_all_epoch:
         return None
-    await ensure_comfy_ready(comfy_url)
+    await ensure_h3_engine_ready(comfy_url)
     cancelled_shots.discard(shot_id)
     proj = load_project(project_id)
     shot = next((s for s in proj.shots if s.id == shot_id), None)
@@ -939,9 +943,25 @@ def agent_capabilities():
     }
 
 
+async def _openai_engine_health(base_url: str) -> dict:
+    """Cheap readiness probe for either local llama-server."""
+    try:
+        async with httpx.AsyncClient(timeout=2.0) as client:
+            response = await client.get(f"{base_url}/models")
+        response.raise_for_status()
+        models = response.json().get("data", [])
+        return {"online": True, "models": [item.get("id", "") for item in models]}
+    except Exception as exc:
+        return {"online": False, "error": str(exc)}
+
+
 @app.get("/api/system/status")
 async def system_status():
-    comfy = await comfy_health()
+    comfy, prompt_rewriter, creative_expander = await asyncio.gather(
+        h3_engine_health(),
+        _openai_engine_health(PROMPT_REWRITER_BASE_URL),
+        _openai_engine_health(CREATIVE_BASE_URL),
+    )
     models_dir = COMFY_DIR / "models"
     available_unets = sorted(
         p.name for p in (models_dir / "diffusion_models").glob("*.safetensors")
@@ -966,6 +986,11 @@ async def system_status():
     gpus = _probe_all_gpu_stats()
     return {
         "comfy": comfy,
+        "engines": {
+            "h3": comfy,
+            "prompt_rewriter": prompt_rewriter,
+            "creative_expander": creative_expander,
+        },
         "gpu": gpus[0] if gpus else None,
         "gpus": gpus,
         "comfy_urls": COMFY_URLS,
@@ -1613,8 +1638,8 @@ CREATIVE_MODELS = {
     "standard": ("unsloth/gemma-3-4b-it-GGUF", "gemma-3-4b-it-Q4_K_M.gguf"),
     "abliterated": ("bartowski/mlabonne_gemma-3-4b-it-abliterated-GGUF", "mlabonne_gemma-3-4b-it-abliterated-Q4_K_M.gguf"),
 }
-CREATIVE_BASE_URL = os.environ.get("H3_CREATIVE_LLM_BASE_URL", "http://127.0.0.1:8012/v1").rstrip("/")
 _creative_launch_lock = threading.Lock()
+_prompt_launch_lock = threading.Lock()
 
 
 def _find_llama_server(rewriter_dir: Path) -> Path:
@@ -1638,6 +1663,71 @@ def _find_llama_server(rewriter_dir: Path) -> Path:
         f"llama-server executable not found. Checked H3_LLAMA_SERVER, {rewriter_dir}/llama-server, "
         f"{rewriter_dir}/runtime/*/llama-*/llama-server, and PATH. Re-run deploy/remote_setup_gb10.sh."
     )
+
+
+def _start_prompt_rewriter() -> str:
+    """Start the structured H3 prompt server through Supervisor or directly."""
+    if shutil.which("supervisorctl"):
+        status = subprocess.run(
+            ["supervisorctl", "status", "h3-prompt-rewriter"],
+            capture_output=True, text=True, check=False, timeout=20,
+        )
+        if "no such process" not in (status.stdout or "").lower():
+            action = "restart" if "RUNNING" in (status.stdout or "") else "start"
+            result = subprocess.run(
+                ["supervisorctl", action, "h3-prompt-rewriter"],
+                capture_output=True, text=True, check=False, timeout=90,
+            )
+            if result.returncode == 0:
+                return f"Supervisor {action} requested for h3-prompt-rewriter"
+
+    with _prompt_launch_lock:
+        rewriter_dir = Path(os.environ.get("H3_REWRITER_DIR", "/workspace/h3-rewriter")).expanduser()
+        model_dir = Path(
+            os.environ.get("H3_PROMPT_MODEL_DIR")
+            or os.environ.get("H3_CREATIVE_MODEL_DIR")
+            or str(rewriter_dir / "models")
+        ).expanduser()
+        model = model_dir / "MiniMax-H3-Prompt-Rewriter-Qwen3.8-27B-Ref2VA-Q5_K_M.gguf"
+        mmproj = model_dir / "mmproj-MiniMax-H3-Prompt-Rewriter-Qwen3.8-27B-Ref2VA-F16.gguf"
+        if not model.is_file() or not mmproj.is_file():
+            raise FileNotFoundError(f"prompt rewriter model or mmproj is missing from {model_dir}")
+        llama_server = _find_llama_server(rewriter_dir)
+        port = str(urlparse(PROMPT_REWRITER_BASE_URL).port or 8001)
+        command = [
+            str(llama_server), "--model", str(model), "--mmproj", str(mmproj),
+            "--host", "127.0.0.1", "--port", port, "--alias", "h3-ref2va-rewriter",
+            "--ctx-size", "32768", "--parallel", "1", "--gpu-layers", "all",
+            "--load-mode", "none", "--flash-attn", "on", "--batch-size", "1024",
+            "--ubatch-size", "256", "--cache-type-k", "q8_0", "--cache-type-v", "q8_0", "--jinja",
+        ]
+        env = os.environ.copy()
+        env["LD_LIBRARY_PATH"] = f"{llama_server.parent}:/usr/local/cuda/lib64:{env.get('LD_LIBRARY_PATH', '')}"
+        env.setdefault("CUDA_VISIBLE_DEVICES", "0")
+        log_dir = Path(os.environ.get("FACADE_WORKSPACE", "/workspace/facade")) / "logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        with (log_dir / "prompt-rewriter.log").open("ab") as log:
+            proc = subprocess.Popen(
+                command, cwd=str(llama_server.parent), env=env,
+                stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
+            )
+        return f"started prompt rewriter process {proc.pid}"
+
+
+async def _ensure_prompt_rewriter_ready(timeout_sec: float = 120.0) -> None:
+    health = await _openai_engine_health(PROMPT_REWRITER_BASE_URL)
+    if health.get("online"):
+        return
+    detail = await asyncio.to_thread(_start_prompt_rewriter)
+    deadline = time.monotonic() + timeout_sec
+    last_error = str(health.get("error") or "no response")
+    while time.monotonic() < deadline:
+        await asyncio.sleep(1.5)
+        health = await _openai_engine_health(PROMPT_REWRITER_BASE_URL)
+        if health.get("online"):
+            return
+        last_error = str(health.get("error") or last_error)
+    raise RuntimeError(f"{detail}, but Prompt AI did not become healthy: {last_error}")
 
 
 def _switch_creative_expander_model(mode: str) -> tuple[bool, bool]:
@@ -1753,6 +1843,27 @@ async def _ensure_creative_expander_ready(mode: Optional[str] = None, timeout_se
     raise RuntimeError(f"Gemma was started but did not become healthy at {CREATIVE_BASE_URL}: {last_error}")
 
 
+@app.post("/api/system/engines/{engine}/start")
+async def start_engine(engine: str):
+    """Start/repair an engine on demand and return its proven health state."""
+    try:
+        if engine == "h3":
+            health = await ensure_h3_engine_ready(timeout_sec=180.0)
+        elif engine == "prompt_rewriter":
+            await _ensure_prompt_rewriter_ready()
+            health = await _openai_engine_health(PROMPT_REWRITER_BASE_URL)
+        elif engine == "creative_expander":
+            await _ensure_creative_expander_ready()
+            health = await _openai_engine_health(CREATIVE_BASE_URL)
+        else:
+            raise HTTPException(status_code=404, detail=f"Unknown engine: {engine}")
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Could not start {engine}: {exc}") from exc
+    return {"engine": engine, "health": health}
+
+
 @app.post("/api/projects/{project_id}/creative-model")
 async def set_project_creative_model(project_id: str, payload: dict):
     """Compatibility route; creative model selection is machine-wide."""
@@ -1849,6 +1960,12 @@ async def api_rewrite_prompt(req: RewritePromptRequest):
             asset = assets.get(asset_id)
             if asset and Path(asset.path).is_file():
                 picture_paths.append(asset.path)
+    try:
+        await _ensure_prompt_rewriter_ready()
+    except Exception as exc:
+        # Keep the deterministic formatter available, while the engine monitor
+        # exposes the failed Prompt AI service and its Start button for repair.
+        logger.warning("Prompt AI could not be auto-started; using structured fallback: %s", exc)
     sections, compiled, source = await rewrite_prompt(
         idea=(
             _with_project_prompt(project, req.idea)

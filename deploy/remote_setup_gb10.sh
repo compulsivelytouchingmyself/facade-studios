@@ -152,6 +152,16 @@ clone_node() {
     if [[ -f "$CUSTOM_NODES/$name/requirements.txt" ]]; then
       "$PIP" install --no-cache-dir -r "$CUSTOM_NODES/$name/requirements.txt" || true
     fi
+  elif [[ -d "$CUSTOM_NODES/$name/.git" ]]; then
+    echo "[facade] Updating custom node: $name"
+    if [[ -z "$(git -C "$CUSTOM_NODES/$name" status --porcelain --untracked-files=no)" ]]; then
+      git -C "$CUSTOM_NODES/$name" pull --ff-only || true
+      if [[ -f "$CUSTOM_NODES/$name/requirements.txt" ]]; then
+        "$PIP" install --no-cache-dir -r "$CUSTOM_NODES/$name/requirements.txt" || true
+      fi
+    else
+      echo "[facade] WARNING: $name has tracked local changes; preserving them and skipping its update."
+    fi
   fi
 }
 

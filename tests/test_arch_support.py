@@ -108,3 +108,17 @@ def test_offline_h3_worker_is_started_before_failure():
 
     assert result["online"] is True
     launch.assert_called_once_with("http://127.0.0.1:8188")
+
+
+def test_h3_engine_is_offline_when_process_lacks_required_upscaler_node():
+    with patch.object(
+        comfy_runner, "comfy_health", new=AsyncMock(return_value={"online": True, "stats": {}})
+    ), patch.object(
+        comfy_runner, "comfy_object_info", new=AsyncMock(return_value={})
+    ):
+        result = asyncio.run(comfy_runner.h3_engine_health("http://127.0.0.1:8188"))
+
+    assert result["online"] is False
+    assert result["process_online"] is True
+    assert result["node_registered"] is False
+    assert comfy_runner.H3_UPSCALER_NODE in result["error"]
