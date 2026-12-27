@@ -33,6 +33,7 @@ export interface TakeResult {
   last_frame_url?: string;
   upscaled_video_url?: string;
   error?: string;
+  generation_prompt?: string;
   duration_ms?: number;
   started_at?: string;
 }

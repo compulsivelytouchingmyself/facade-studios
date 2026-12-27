@@ -581,6 +581,9 @@ async def _render_single_shot(
 
         take.status = "running"
         take.started_at = _now_iso()
+        # Freeze the exact final prompt on the individual take before handing
+        # it to ComfyUI. Later shot edits and rerolls cannot rewrite history.
+        take.generation_prompt = prompt_text
         save_project(proj)
         active_render_info.update({
             "project_id": project_id,

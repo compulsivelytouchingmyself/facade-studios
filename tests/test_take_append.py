@@ -9,6 +9,19 @@ import app as facade_app
 from models import Project, RenderShotRequest, Shot, TakeResult
 
 
+def test_take_generation_prompt_round_trips_verbatim():
+    prompt = (
+        "Mandatory LoRA Keywords: cinematic grain, exact face\n\n"
+        "subject_definitions:\n<Subject 1> is the woman in <Picture 1>.\n\n"
+        "detailed_description:\n[Shot 1] She says: <d>[English] Not yet.</d>"
+    )
+    take = TakeResult(id="take-debug", seed=123, generation_prompt=prompt)
+
+    restored = TakeResult.model_validate_json(take.model_dump_json())
+
+    assert restored.generation_prompt == prompt
+
+
 def test_queue_shot_render_appends_instead_of_replacing(tmp_path: Path):
     orig_projects_dir = facade_app.PROJECTS_DIR
     orig_queue = facade_app.render_queue

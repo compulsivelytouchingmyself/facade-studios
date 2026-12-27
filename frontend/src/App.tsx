@@ -7,6 +7,7 @@ import {
   Download,
   Film,
   Image as ImageIcon,
+  Info,
   Layers,
   Loader2,
   Music,
@@ -20,6 +21,7 @@ import {
   Trash2,
   Upload,
   Wand2,
+  X,
   Zap,
 } from 'lucide-react';
 import { api } from './api';
@@ -149,6 +151,7 @@ export default function App() {
   const [activeShotId, setActiveShotId] = useState<string | null>(null);
   const [newProjName, setNewProjName] = useState('');
   const [ideaInput, setIdeaInput] = useState('');
+  const [inspectedPrompt, setInspectedPrompt] = useState<{ takeId: string; prompt: string } | null>(null);
   const [rewriting, setRewriting] = useState(false);
   const [expandingCreative, setExpandingCreative] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -1912,7 +1915,18 @@ export default function App() {
                           activeShot.approved_take_id === take.id ? 'border-emerald-500' : 'border-zinc-800'
                         }`}
                       >
-                        <div className="grid grid-cols-3 items-center gap-2 text-xs">
+                        {take.generation_prompt && (
+                          <button
+                            type="button"
+                            onClick={() => setInspectedPrompt({ takeId: take.id, prompt: take.generation_prompt! })}
+                            className="absolute right-1.5 top-1.5 z-10 rounded border border-sky-500/35 bg-zinc-950/90 p-1 text-sky-300 hover:bg-sky-500/15 hover:text-sky-200"
+                            title="Show the exact prompt sent to H3 for this take"
+                            aria-label={`Show generation prompt for take ${idx + 1}`}
+                          >
+                            <Info className="h-3.5 w-3.5" />
+                          </button>
+                        )}
+                        <div className="grid grid-cols-3 items-center gap-2 pr-6 text-xs">
                           <span className="truncate font-medium" title={`seed ${take.seed}`}>Take {idx + 1} (seed {take.seed})</span>
                           <span className={`text-center font-mono text-sm font-semibold tabular-nums ${take.status === 'running' ? 'text-amber-300' : 'text-zinc-300'}`}>
                             {take.status === 'running' ? formatElapsed(take.started_at, clockNow) : formatDurationMs(take.duration_ms)}
@@ -2857,6 +2871,46 @@ export default function App() {
       )}
 
       {/* Global Upload Progress Bar (mobile-friendly) */}
+      {inspectedPrompt && (
+        <div
+          className="fixed inset-0 z-[80] flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Exact generation prompt"
+          onClick={() => setInspectedPrompt(null)}
+        >
+          <div
+            className="flex max-h-[85vh] w-full max-w-4xl flex-col overflow-hidden rounded-xl border border-sky-500/40 bg-zinc-950 shadow-2xl"
+            onClick={(event) => event.stopPropagation()}
+          >
+            <div className="flex items-center justify-between gap-3 border-b border-zinc-800 px-4 py-3">
+              <div>
+                <div className="text-sm font-semibold text-zinc-100">Exact prompt sent to H3</div>
+                <div className="font-mono text-[10px] text-zinc-500">{inspectedPrompt.takeId}</div>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => navigator.clipboard.writeText(inspectedPrompt.prompt)}
+                  className="rounded border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-300 hover:bg-zinc-800"
+                >
+                  Copy prompt
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setInspectedPrompt(null)}
+                  className="rounded p-1.5 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
+                  aria-label="Close prompt inspector"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+            </div>
+            <pre className="min-h-0 flex-1 overflow-auto whitespace-pre-wrap break-words p-4 font-mono text-xs leading-5 text-zinc-200">{inspectedPrompt.prompt}</pre>
+          </div>
+        </div>
+      )}
+
       {uploadProgress && (
         <div className="fixed bottom-3 left-3 z-50 w-72 max-w-[calc(100vw-1.5rem)] rounded-lg bg-zinc-900/95 border border-sky-500/50 shadow-xl backdrop-blur p-2.5 text-[11px] space-y-1.5">
           <div className="flex items-center justify-between gap-2">
