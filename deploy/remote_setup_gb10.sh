@@ -107,6 +107,23 @@ fi
 # 1. Backend Python dependencies (preserve existing PyTorch cu130!)
 "$PIP" install --no-cache-dir -r "$STUDIO_DIR/backend/requirements.txt"
 "$PIP" install --no-cache-dir comfy-kitchen || true
+# Ensure torchaudio matches the preinstalled torch ABI (comfyui-minimax-h3-audio-T8 requires it).
+if ! "$PY" -c "import torchaudio" >/dev/null 2>&1; then
+  TORCH_SPEC="$("$PY" -c "import torch; v=torch.__version__; base=v.split('+')[0]; cu=v.split('+')[1] if '+' in v else ''; print(f'{base}|{cu}')" 2>/dev/null || echo '')"
+  TORCH_BASE="${TORCH_SPEC%%|*}"
+  TORCH_CU="${TORCH_SPEC#*|}"
+  if [[ -n "$TORCH_BASE" ]]; then
+    echo "[facade] Installing matching torchaudio==${TORCH_BASE} (${TORCH_CU:-pypi}) with --no-deps..."
+    if [[ -n "$TORCH_CU" ]]; then
+      "$PIP" install --no-cache-dir --force-reinstall --no-deps "torchaudio==${TORCH_BASE}" --index-url "https://download.pytorch.org/whl/${TORCH_CU}" \
+        || "$PIP" install --no-cache-dir --no-deps "torchaudio==${TORCH_BASE}" \
+        || echo "[facade] WARNING: Could not install matching torchaudio==${TORCH_BASE}"
+    else
+      "$PIP" install --no-cache-dir --force-reinstall --no-deps "torchaudio==${TORCH_BASE}" \
+        || echo "[facade] WARNING: Could not install matching torchaudio==${TORCH_BASE}"
+    fi
+  fi
+fi
 
 # 2. Headless ComfyUI + H3 custom nodes
 if [[ -f "$COMFY_DIR/main.py" ]]; then
@@ -122,7 +139,8 @@ else
   fi
 fi
 if [[ -d "$COMFY_DIR/.git" ]]; then
-  if [[ -z "$(git -C "$COMFY_DIR" status --porcelain --untracked-files=no)" ]]; then
+  CORE_DIRTY="$(git -C "$COMFY_DIR" status --porcelain --untracked-files=no | grep -v '^ D output/_output_images_will_be_put_here$' || true)"
+  if [[ -z "$CORE_DIRTY" ]]; then
     echo "[facade] Updating ComfyUI core to stay compatible with current H3 custom nodes..."
     git -C "$COMFY_DIR" pull --ff-only || true
   else
