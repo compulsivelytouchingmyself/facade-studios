@@ -218,7 +218,11 @@ def _repair_h3_extension_and_restart() -> str:
             ["git", "status", "--porcelain", "--untracked-files=no"],
             cwd=COMFY_DIR, capture_output=True, text=True, check=True, timeout=20,
         ).stdout.strip()
-        if core_dirty:
+        core_dirty_lines = [
+            line for line in core_dirty.splitlines()
+            if line.strip() and line.strip() != "D output/_output_images_will_be_put_here"
+        ]
+        if core_dirty_lines:
             raise RuntimeError(f"ComfyUI core has tracked local changes at {COMFY_DIR}; refusing to overwrite them")
         core_pull = subprocess.run(
             ["git", "pull", "--ff-only"], cwd=COMFY_DIR,

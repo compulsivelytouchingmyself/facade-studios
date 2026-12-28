@@ -265,9 +265,13 @@ def refresh_comfy_core() -> bool:
     if not (comfy_dir / ".git").is_dir():
         announce("comfy", f"ComfyUI core is immutable at {comfy_dir}; leaving the container-pinned copy intact.")
         return False
-    dirty = captured(["git", "status", "--porcelain", "--untracked-files=no"], cwd=comfy_dir)
-    if dirty:
-        raise ManagerError("ComfyUI core has tracked local changes; refusing to overwrite them:\n" + dirty)
+    raw_dirty = captured(["git", "status", "--porcelain", "--untracked-files=no"], cwd=comfy_dir)
+    dirty_lines = [
+        line for line in raw_dirty.splitlines()
+        if line.strip() and line.strip() != "D output/_output_images_will_be_put_here"
+    ]
+    if dirty_lines:
+        raise ManagerError("ComfyUI core has tracked local changes; refusing to overwrite them:\n" + "\n".join(dirty_lines))
     announce("comfy", f"Fast-forwarding ComfyUI core in {comfy_dir} before updating its H3 node pack.")
     run(["git", "pull", "--ff-only"], cwd=comfy_dir)
     requirements = comfy_dir / "requirements.txt"
