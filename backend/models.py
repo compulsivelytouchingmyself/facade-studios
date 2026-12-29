@@ -41,6 +41,8 @@ class TakeResult(BaseModel):
     last_frame_path: Optional[str] = None
     upscaled_video_url: Optional[str] = None
     upscaled_video_path: Optional[str] = None
+    latent_path: Optional[str] = None
+    continuation_engine: Optional[Literal["latent", "video"]] = None
     error: Optional[str] = None
     generation_prompt: Optional[str] = None
     duration_ms: Optional[int] = None

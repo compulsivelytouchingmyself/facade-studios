@@ -18,7 +18,7 @@ import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Optional
+from typing import Literal, Optional
 from urllib.parse import urlparse
 
 import httpx
@@ -31,6 +31,7 @@ from PIL import Image
 from color_matcher import run_color_match_pipeline
 from comfy_runner import (
     COMFY_DIR,
+    COMFY_OUTPUT_DIR,
     COMFY_URLS,
     build_h3_workflow_graph,
     comfy_health,
@@ -39,6 +40,7 @@ from comfy_runner import (
     extract_tail_clip_ffmpeg,
     h3_continuation_frame_count,
     h3_engine_health,
+    h3_prefixstream_health,
     h3_upscaler_health,
     h3_frame_count,
     interrupt_comfy,
@@ -514,12 +516,29 @@ async def _render_single_shot(
         [lora.name for lora in shot.loras if lora.enabled],
     )
 
+    prefixstream_ready = False
+    try:
+        ps_health = await h3_prefixstream_health(comfy_url=comfy_url)
+        prefixstream_ready = bool(ps_health.get("node_registered"))
+    except Exception:
+        prefixstream_ready = False
+
     cont_rel: Optional[str] = None
+    cont_latent_path: Optional[str] = None
+    continuation_engine: Optional[Literal["latent", "video"]] = None
     if shot.mode == "continue" and shot.parent_shot_id and shot.parent_take_id:
         parent_shot = next((s for s in proj.shots if s.id == shot.parent_shot_id), None)
         if parent_shot:
             parent_take = next((t for t in parent_shot.takes if t.id == shot.parent_take_id), None)
-            if parent_take and parent_take.video_path and Path(parent_take.video_path).is_file():
+            if (
+                prefixstream_ready
+                and parent_take
+                and parent_take.latent_path
+                and Path(parent_take.latent_path).is_file()
+            ):
+                cont_latent_path = str(parent_take.latent_path)
+                continuation_engine = "latent"
+            elif parent_take and parent_take.video_path and Path(parent_take.video_path).is_file():
                 tail_mp4 = _project_dir(project_id) / "shots" / shot.id / "parent_tail.mp4"
                 parent_overlap = max(0, int(parent_shot.overlap_frames)) if parent_shot.mode == "continue" else 0
                 parent_content_frames = max(1, round(float(parent_shot.duration_sec) * 24))
@@ -531,12 +550,14 @@ async def _render_single_shot(
                     end_frame=parent_end_frame,
                 )
                 cont_rel = stage_file_to_comfy_input(tail_mp4, f"{project_id}/{shot.id}")
+                continuation_engine = "video"
 
     # Continuation output begins with the preserved parent tail. Generate enough
     # additional frames that trimming that prefix still leaves the full shot time.
+    has_continuation = bool(cont_latent_path or cont_rel)
     frames = (
         h3_continuation_frame_count(shot.duration_sec, shot.overlap_frames)
-        if cont_rel
+        if has_continuation
         else h3_frame_count(shot.duration_sec)
     )
 
@@ -619,6 +640,8 @@ async def _render_single_shot(
                 video_rel_paths=vid_rels,
                 filename_prefix=f"h3studio/{project_id}/{shot.id}/{take.id}",
                 continuation_video_rel=cont_rel,
+                continuation_latent_path=cont_latent_path,
+                save_latent_enabled=prefixstream_ready,
                 overlap_frames=shot.overlap_frames,
                 audio_loader_type=audio_loader_type,
                 use_latent_upscale=shot.use_latent_upscale,
@@ -631,11 +654,23 @@ async def _render_single_shot(
             take_dir.mkdir(parents=True, exist_ok=True)
             dst_mp4 = take_dir / f"{take.id}.mp4"
             if shot.use_album_slice and proj.album_path and Path(proj.album_path).is_file():
-                overlap_sec = (max(0, int(shot.overlap_frames)) / 24.0) if cont_rel else 0.0
+                overlap_sec = (max(0, int(shot.overlap_frames)) / 24.0) if has_continuation else 0.0
                 mux_start = max(0.0, float(shot.start_sec) - overlap_sec)
                 _mux_soundtrack_onto_take(Path(out_src), Path(proj.album_path), dst_mp4, mux_start)
             else:
                 shutil.copy2(out_src, dst_mp4)
+            # Persist Pass-1 AV latent alongside the take when PrefixStream saved one.
+            if prefixstream_ready:
+                saved_latent_src = COMFY_OUTPUT_DIR / f"h3studio/{project_id}/{shot.id}/{take.id}_latent_00001.safetensors"
+                if saved_latent_src.is_file():
+                    dst_latent = take_dir / f"{take.id}.safetensors"
+                    shutil.copy2(saved_latent_src, dst_latent)
+                    try:
+                        saved_latent_src.unlink()
+                    except OSError:
+                        pass
+                    take.latent_path = str(dst_latent)
+            take.continuation_engine = continuation_engine
             last_png = take_dir / f"{take.id}_last.png"
             extract_last_frame_ffmpeg(dst_mp4, last_png)
 
@@ -1000,9 +1035,10 @@ async def _prompt_rewriter_health() -> dict:
 
 @app.get("/api/system/status")
 async def system_status():
-    comfy, upscaler, prompt_rewriter, creative_expander = await asyncio.gather(
+    comfy, upscaler, prefixstream, prompt_rewriter, creative_expander = await asyncio.gather(
         h3_engine_health(),
         h3_upscaler_health(),
+        h3_prefixstream_health(),
         _prompt_rewriter_health(),
         _openai_engine_health(CREATIVE_BASE_URL),
     )
@@ -1033,6 +1069,7 @@ async def system_status():
         "engines": {
             "h3": comfy,
             "upscaler": upscaler,
+            "prefixstream": prefixstream,
             "prompt_rewriter": prompt_rewriter,
             "creative_expander": creative_expander,
         },

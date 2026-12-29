@@ -201,6 +201,7 @@ clone_node "https://github.com/igorls/comfyui-h3-editor.git" "comfyui-h3-editor"
 clone_node "https://github.com/Luisacaotica/ComfyUI-MiniMaxH3Mod.git" "ComfyUI-MiniMaxH3Mod"
 clone_node "https://github.com/T8mars/comfyui-minimax-h3-audio-T8.git" "comfyui-minimax-h3-audio-T8"
 clone_node "https://github.com/Adudeguyman/ComfyUI-Fantastic-MiniMaxH3-PromptBuilder.git" "ComfyUI-Fantastic-MiniMaxH3-PromptBuilder"
+clone_node "https://github.com/knoic/ComfyUI-MiniMaxH3-PrefixStream.git" "ComfyUI-MiniMaxH3-PrefixStream"
 clone_node "https://github.com/rgthree/rgthree-comfy.git" "rgthree-comfy"
 
 # 3. Download arch/GPU-appropriate H3 models (skip if already present to save bandwidth)

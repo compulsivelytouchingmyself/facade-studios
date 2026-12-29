@@ -35,6 +35,19 @@ TEXT_ENCODER_INT8 = "qwen3vl_32b_minimax_h3_int8_convrot.safetensors"
 TEXT_ENCODER_BF16 = "qwen3vl_32b_minimax_h3_bf16.safetensors"
 H3_UPSCALER_NODE = "MiniMaxH3LatentUpscale2DT8"
 H3_CORE_NODE = "MiniMaxH3ReferenceToVideo"
+PREFIXSTREAM_CONFIG_NODE = "MiniMaxPrefixCacheConfig"
+PREFIXSTREAM_APPLIER_NODE = "MiniMaxPrefixCacheApplier"
+PREFIXSTREAM_SAVE_LATENT_NODE = "MiniMaxSaveLatent"
+PREFIXSTREAM_LOAD_LATENT_NODE = "MiniMaxLoadLatent"
+PREFIXSTREAM_SUPPORTED_FRAMES = (5, 22, 39, 56, 73, 90, 107, 124, 141, 158, 175, 192)
+PREFIXSTREAM_DEFAULT_ANCHOR_MODE = "One-Take (智能刷新)"
+
+
+def _nearest_prefixstream_frames(overlap_frames: int) -> str:
+    """Snap an overlap frame count to PrefixStream's supported 17k+5 continuation grid."""
+    target = max(5, int(overlap_frames or 39))
+    snapped = min(PREFIXSTREAM_SUPPORTED_FRAMES, key=lambda n: abs(n - target))
+    return str(snapped)
 
 
 def _detect_gpu_compute_cap() -> Optional[float]:
@@ -318,6 +331,33 @@ async def h3_upscaler_health(comfy_url: Optional[str] = None) -> dict[str, Any]:
     return {**health, "online": True, "node_registered": True}
 
 
+async def h3_prefixstream_health(comfy_url: Optional[str] = None) -> dict[str, Any]:
+    """Report whether headless PrefixStream latent-continuation nodes are registered."""
+    health = await comfy_health(comfy_url)
+    if not health.get("online"):
+        return {**health, "node_registered": False}
+    try:
+        applier_info, saver_info = await asyncio.gather(
+            comfy_object_info(PREFIXSTREAM_APPLIER_NODE, comfy_url=comfy_url),
+            comfy_object_info(PREFIXSTREAM_SAVE_LATENT_NODE, comfy_url=comfy_url),
+        )
+        registered = (
+            PREFIXSTREAM_APPLIER_NODE in applier_info
+            and PREFIXSTREAM_SAVE_LATENT_NODE in saver_info
+        )
+    except Exception as exc:
+        return {**health, "online": False, "node_registered": False, "error": str(exc)}
+    if not registered:
+        return {
+            **health,
+            "online": False,
+            "process_online": True,
+            "node_registered": False,
+            "error": f"Required nodes {PREFIXSTREAM_APPLIER_NODE}/{PREFIXSTREAM_SAVE_LATENT_NODE} are not registered",
+        }
+    return {**health, "online": True, "node_registered": True}
+
+
 async def ensure_h3_engine_ready(comfy_url: Optional[str] = None, timeout_sec: float = 180.0) -> dict[str, Any]:
     """Start or repair the core H3 renderer."""
     url = (comfy_url or COMFY_URLS[0]).rstrip("/")
@@ -507,6 +547,9 @@ def build_h3_workflow_graph(
     filename_prefix: str,
     video_rel_paths: Optional[list[str]] = None,
     continuation_video_rel: Optional[str] = None,
+    continuation_latent_path: Optional[str] = None,
+    save_latent_enabled: bool = False,
+    prefixstream_anchor_mode: str = PREFIXSTREAM_DEFAULT_ANCHOR_MODE,
     overlap_frames: int = 39,
     audio_loader_type: str = "VHS_LoadAudioUpload",
     use_latent_upscale: bool = True,
@@ -613,8 +656,38 @@ def build_h3_workflow_graph(
     cond_out = [ref2v_node, 0]
     latent_out = [ref2v_node, 1]
 
-    # 3. Seamless video continuation via tail overlap + H3ApplyEditMask
-    if continuation_video_rel:
+    # 3. Seamless video continuation:
+    #    - Preferred: PrefixStream native latent-to-latent continuation (zero VAE round-trip).
+    #    - Fallback: MP4 tail clip overlap + H3ApplyEditMask + MiniMaxH3AddGuide.
+    if continuation_latent_path:
+        load_ctx = add(PREFIXSTREAM_LOAD_LATENT_NODE, {
+            "latent_path": str(continuation_latent_path),
+            "clip_index": 1,
+        })
+        ps_config = add(PREFIXSTREAM_CONFIG_NODE, {
+            "cache_mode": "Native Masked AV (Recommended)",
+            "continuation_frames": _nearest_prefixstream_frames(overlap_frames),
+            "audio_tail_carryover": "Match Video Handover",
+            "audio_feather_ticks": 0,
+            "video_context_denoise": 0.0,
+            "audio_continuation_mode": "Auto (Recommended)",
+            "anchor_sink_mode": prefixstream_anchor_mode or PREFIXSTREAM_DEFAULT_ANCHOR_MODE,
+            "tail_noise_aug": 0.0,
+            "spectral_clamp_strength": 0.0,
+            "dit_feature_guard": 0.55,
+            "ref_lighting_balance": 1.6,
+        })
+        ps_applier = add(PREFIXSTREAM_APPLIER_NODE, {
+            "model": model_out,
+            "conditioning": cond_out,
+            "cache_config": [ps_config, 0],
+            "context_latent": [load_ctx, 0],
+            "target_latent": latent_out,
+        })
+        model_out = [ps_applier, 0]
+        cond_out = [ps_applier, 1]
+        latent_out = [ps_applier, 3]
+    elif continuation_video_rel:
         load_vid = add("VHS_LoadVideo", {
             "video": continuation_video_rel,
             "force_rate": 24,
@@ -697,6 +770,14 @@ def build_h3_workflow_graph(
         "sigmas": [sched_node, 0],
         "latent_image": latent_out,
     })
+
+    # Optional Pass-1 AV latent persistence for lossless continuation on subsequent shots.
+    if save_latent_enabled:
+        add(PREFIXSTREAM_SAVE_LATENT_NODE, {
+            "latent": [adv_sampler, 0],
+            "filename_prefix": f"{filename_prefix}_latent",
+            "clip_index": 1,
+        })
 
     # 5. Optional learned H3 spatial upscale on the joint AV latent. This is
     # the official T8 GPU path; placing it before VAE decode avoids falling
