@@ -2425,6 +2425,39 @@ def _has_audio_stream(path: Path) -> bool:
         return False
 
 
+def _run_ffmpeg(cmd: list[str], label: str = "FFmpeg") -> subprocess.CompletedProcess:
+    """Run FFmpeg and surface the actual stderr tail on failure instead of a bare exit code."""
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    if proc.returncode != 0:
+        err_lines = [line.strip() for line in (proc.stderr or "").splitlines() if line.strip()]
+        tail = " | ".join(err_lines[-8:]) if err_lines else f"exit code {proc.returncode}"
+        raise RuntimeError(f"{label} failed ({proc.returncode}): {tail}")
+    return proc
+
+
+def _probe_video_dimensions(path: Path) -> Optional[tuple[int, int]]:
+    """Return (width, height) of the first video stream, or None if unavailable."""
+    try:
+        output = subprocess.check_output(
+            [
+                "ffprobe", "-v", "error",
+                "-select_streams", "v:0",
+                "-show_entries", "stream=width,height",
+                "-of", "json", str(path),
+            ],
+            text=True,
+        )
+        streams = json.loads(output).get("streams", [])
+        if streams:
+            w = int(streams[0].get("width") or 0)
+            h = int(streams[0].get("height") or 0)
+            if w > 0 and h > 0:
+                return w, h
+    except Exception:
+        pass
+    return None
+
+
 def _normalize_assembly_clip(
     src: Path,
     dst: Path,
@@ -2432,6 +2465,7 @@ def _normalize_assembly_clip(
     fps: int = 24,
     keep_audio: bool = False,
     end_trim_frames: int = 0,
+    target_size: Optional[tuple[int, int]] = None,
 ) -> None:
     """Remove a continuation prefix and produce exactly one shot's timeline frames."""
     total_frames = _probe_video_frame_count(src)
@@ -2447,10 +2481,21 @@ def _normalize_assembly_clip(
     # stretch only those legacy post-overlap frames so repaired masters keep their promised length.
     timeline_scale = 1.0 if int(end_trim_frames) != 0 else (base_content_frames / float(kept_frames))
     out_frames = kept_frames if int(end_trim_frames) != 0 else base_content_frames
-    video_filter = (
-        f"trim=start_frame={start_frame}:end_frame={end_frame},"
-        f"setpts={timeline_scale:.12f}*(PTS-STARTPTS),fps={fps}"
-    )
+    vf_parts = [
+        f"trim=start_frame={start_frame}:end_frame={end_frame}",
+        f"setpts={timeline_scale:.12f}*(PTS-STARTPTS)",
+        f"fps={fps}",
+    ]
+    if target_size and target_size[0] > 0 and target_size[1] > 0:
+        tw, th = target_size
+        vf_parts.extend([
+            f"scale={tw}:{th}:force_original_aspect_ratio=decrease",
+            f"pad={tw}:{th}:(ow-iw)/2:(oh-ih)/2",
+            "setsar=1",
+        ])
+    else:
+        vf_parts.append("setsar=1")
+    video_filter = ",".join(vf_parts)
     dst.parent.mkdir(parents=True, exist_ok=True)
     cmd = ["ffmpeg", "-y", "-i", str(src)]
     if keep_audio:
@@ -2458,7 +2503,11 @@ def _normalize_assembly_clip(
         end_sec = end_frame / float(fps)
         target_sec = out_frames / float(fps)
         if _has_audio_stream(src):
-            audio_filter = f"atrim=start={start_sec:.6f}:end={end_sec:.6f},asetpts=PTS-STARTPTS,aresample=48000"
+            audio_filter = (
+                f"atrim=start={start_sec:.6f}:end={end_sec:.6f},"
+                "asetpts=PTS-STARTPTS,"
+                "aformat=sample_rates=48000:channel_layouts=stereo"
+            )
             cmd.extend([
                 "-vf", video_filter,
                 "-af", audio_filter,
@@ -2483,7 +2532,7 @@ def _normalize_assembly_clip(
         "-pix_fmt", "yuv420p", "-r", str(fps),
         str(dst),
     ])
-    subprocess.run(cmd, check=True, capture_output=True)
+    _run_ffmpeg(cmd, label=f"Normalize shot {shot.index + 1}")
 
 
 def _set_assembly_state(project_id: str, **fields) -> dict:
@@ -2619,6 +2668,12 @@ def assemble_feature(project_id: str):
         segment_dir = out_dir / "segments"
         normalized_clips: list[Path] = []
         has_soundtrack = bool(proj.album_path and Path(proj.album_path).is_file())
+        dims = [d for _, clip in approved_clips if (d := _probe_video_dimensions(clip)) is not None]
+        target_size: Optional[tuple[int, int]] = None
+        if dims:
+            max_w = max(w for w, _ in dims)
+            max_h = max(h for _, h in dims)
+            target_size = (max_w + (max_w % 2), max_h + (max_h % 2))
         for idx, (shot, clip) in enumerate(approved_clips):
             pct = 5 + int((idx / max(1, total)) * 75)
             _set_assembly_state(project_id, state="running", percent=pct, step=f"Normalizing shot {idx + 1}/{total} ({shot.title})…")
@@ -2626,7 +2681,14 @@ def assemble_feature(project_id: str):
             next_end_trim = 0
             if idx + 1 < total and approved_clips[idx + 1][0].mode == "continue":
                 next_end_trim = int(approved_clips[idx + 1][0].seam_end_trim_frames)
-            _normalize_assembly_clip(clip, normalized, shot, keep_audio=not has_soundtrack, end_trim_frames=next_end_trim)
+            _normalize_assembly_clip(
+                clip,
+                normalized,
+                shot,
+                keep_audio=not has_soundtrack,
+                end_trim_frames=next_end_trim,
+                target_size=target_size,
+            )
             normalized_clips.append(normalized)
 
         _set_assembly_state(project_id, state="running", percent=84, step="Concatenating clips…")
@@ -2639,15 +2701,15 @@ def assemble_feature(project_id: str):
                 encoding="utf-8",
             )
             video_only = out_dir / "master_video_only.mp4"
-            subprocess.run(
+            _run_ffmpeg(
                 ["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", str(concat_txt), "-c", "copy", str(video_only)],
-                check=True, capture_output=True,
+                label="Concat video-only master",
             )
             master = out_dir / "master_feature.mp4"
             _set_assembly_state(project_id, state="running", percent=92, step="Muxing soundtrack audio…")
             soundtrack_start = max(0.0, float(approved_clips[0][0].start_sec))
             audio_input_args = ["-ss", f"{soundtrack_start:.3f}"] if soundtrack_start > 0 else []
-            subprocess.run(
+            _run_ffmpeg(
                 [
                     "ffmpeg", "-y",
                     "-i", str(video_only),
@@ -2657,7 +2719,7 @@ def assemble_feature(project_id: str):
                     "-c:v", "copy", "-c:a", "aac", "-b:a", "256k", "-shortest",
                     str(master),
                 ],
-                check=True, capture_output=True,
+                label="Mux soundtrack audio",
             )
         else:
             master = out_dir / "master_feature.mp4"
@@ -2672,11 +2734,12 @@ def assemble_feature(project_id: str):
             if any(x > 0 for x in xfades) and len(normalized_clips) > 1:
                 durations = [_probe_video_frame_count(p) / float(fps) for p in normalized_clips]
                 parts: list[str] = []
-                # Normalize every video input to a single timebase so concat + xfade never mismatch.
+                # Normalize every video/audio input to a single timebase, SAR, pixel format, and sample layout.
                 for i in range(len(normalized_clips)):
-                    parts.append(f"[{i}:v:0]settb=AVTB,fps={fps}[vn{i}]")
+                    parts.append(f"[{i}:v:0]settb=AVTB,fps={fps},setsar=1,format=yuv420p[vn{i}]")
+                    parts.append(f"[{i}:a:0]aformat=sample_rates=48000:channel_layouts=stereo[an{i}]")
                 v_prev = "[vn0]"
-                a_prev = "[0:a:0]"
+                a_prev = "[an0]"
                 cum_dur = durations[0]
                 for i in range(1, len(normalized_clips)):
                     xf = xfades[i]
@@ -2686,24 +2749,27 @@ def assemble_feature(project_id: str):
                     if xf > 0:
                         xf_dur = min(durations[i - 1] * 0.4, durations[i] * 0.4, xf / float(fps))
                         offset = max(0.0, cum_dur - xf_dur)
-                        parts.append(f"{v_prev}[vn{i}]xfade=transition=fade:duration={xf_dur:.6f}:offset={offset:.6f},settb=AVTB,fps={fps}{v_out}")
-                        parts.append(f"{a_prev}[{i}:a:0]acrossfade=d={xf_dur:.6f}:c1=tri:c2=tri{a_out}")
+                        parts.append(f"{v_prev}[vn{i}]xfade=transition=fade:duration={xf_dur:.6f}:offset={offset:.6f},settb=AVTB,fps={fps},format=yuv420p{v_out}")
+                        parts.append(f"{a_prev}[an{i}]acrossfade=d={xf_dur:.6f}:c1=tri:c2=tri{a_out}")
                         cum_dur = cum_dur + durations[i] - xf_dur
                     else:
-                        parts.append(f"{v_prev}[vn{i}]concat=n=2:v=1:a=0,settb=AVTB,fps={fps}{v_out}")
-                        parts.append(f"{a_prev}[{i}:a:0]concat=n=2:v=0:a=1{a_out}")
+                        parts.append(f"{v_prev}[vn{i}]concat=n=2:v=1:a=0,settb=AVTB,fps={fps},format=yuv420p{v_out}")
+                        parts.append(f"{a_prev}[an{i}]concat=n=2:v=0:a=1{a_out}")
                         cum_dur += durations[i]
                     v_prev = v_out
                     a_prev = a_out
                 filter_complex = ";".join(parts)
             else:
-                a_labels = "".join(f"[{i}:a:0]" for i in range(len(normalized_clips)))
-                v_labels = "".join(f"[{i}:v:0]" for i in range(len(normalized_clips)))
+                v_norm = "".join(f"[{i}:v:0]settb=AVTB,fps={fps},setsar=1,format=yuv420p[vn{i}];" for i in range(len(normalized_clips)))
+                a_norm = "".join(f"[{i}:a:0]aformat=sample_rates=48000:channel_layouts=stereo[an{i}];" for i in range(len(normalized_clips)))
+                v_labels = "".join(f"[vn{i}]" for i in range(len(normalized_clips)))
+                a_labels = "".join(f"[an{i}]" for i in range(len(normalized_clips)))
                 filter_complex = (
+                    f"{v_norm}{a_norm}"
                     f"{v_labels}concat=n={len(normalized_clips)}:v=1:a=0[vout];"
                     f"{a_labels}concat=n={len(normalized_clips)}:v=0:a=1[aout]"
                 )
-            subprocess.run(
+            _run_ffmpeg(
                 [
                     "ffmpeg", "-y",
                     *inputs,
@@ -2713,7 +2779,7 @@ def assemble_feature(project_id: str):
                     "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
                     str(master),
                 ],
-                check=True, capture_output=True,
+                label="Stitch master feature",
             )
 
         proj.assembled_video_url = f"/media/projects/{_project_media_rel(project_id)}/final/master_feature.mp4?v={int(time.time())}"
