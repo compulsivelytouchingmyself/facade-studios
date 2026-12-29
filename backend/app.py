@@ -2437,7 +2437,7 @@ def preview_shot_seam(project_id: str, shot_id: str, payload: dict):
 
     trim_val = max(-60, min(60, int(payload.get("seam_trim_frames", shot.seam_trim_frames))))
     end_trim_val = max(-60, min(60, int(payload.get("seam_end_trim_frames", shot.seam_end_trim_frames))))
-    xfade_val = max(0, min(12, int(payload.get("seam_crossfade_frames", shot.seam_crossfade_frames))))
+    xfade_val = max(0, min(48, int(payload.get("seam_crossfade_frames", shot.seam_crossfade_frames))))
     shot.seam_trim_frames = trim_val
     shot.seam_end_trim_frames = end_trim_val
     shot.seam_crossfade_frames = xfade_val
@@ -2591,7 +2591,7 @@ def assemble_feature(project_id: str):
                 inputs.extend(["-i", str(clip_path)])
             fps = 24
             xfades = [
-                max(0, min(12, int(approved_clips[i][0].seam_crossfade_frames))) if i > 0 and approved_clips[i][0].mode == "continue" else 0
+                max(0, min(48, int(approved_clips[i][0].seam_crossfade_frames))) if i > 0 and approved_clips[i][0].mode == "continue" else 0
                 for i in range(len(normalized_clips))
             ]
             if any(x > 0 for x in xfades) and len(normalized_clips) > 1:

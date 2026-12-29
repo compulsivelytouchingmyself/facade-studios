@@ -909,9 +909,9 @@ export default function App() {
     nextCrossfade = shot.seam_crossfade_frames || 0,
   ) => {
     if (!project) return;
-    const clampedTrim = Math.max(-60, Math.min(60, nextTrim));
-    const clampedEnd = Math.max(-60, Math.min(60, nextEndTrim));
-    const clampedXf = Math.max(0, Math.min(12, nextCrossfade));
+    const clampedTrim = Math.max(-60, Math.min(60, Math.round(nextTrim)));
+    const clampedEnd = Math.max(-60, Math.min(60, Math.round(nextEndTrim)));
+    const clampedXf = Math.max(0, Math.min(48, Math.round(nextCrossfade)));
     setSeamBusyId(shot.id);
     setProject((prev) =>
       prev
@@ -2466,57 +2466,142 @@ export default function App() {
                     </div>
                     <button onClick={() => { setActiveShotId(shot.id); setWorkspaceTab('shots'); }} className="px-2.5 py-1 rounded bg-zinc-800 hover:bg-zinc-700 text-xs">Edit Shot</button>
                   </div>
-                  {canTuneSeam && (
-                    <div className="rounded-lg border border-amber-500/25 bg-amber-950/15 p-2.5 space-y-2 text-xs">
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div className="flex flex-wrap items-center gap-3">
-                          <span className="text-amber-200 font-medium inline-flex items-center gap-1">
-                            Prev End <span className="font-mono text-zinc-300">({endTrim >= 0 ? `+${endTrim}` : endTrim}f)</span>:
-                            {[-6, -1].map((delta) => (
-                              <button key={`pe${delta}`} type="button" disabled={seamBusyId === shot.id} onClick={() => handlePreviewSeam(shot, trim, endTrim + delta, xfade)} className="px-1.5 py-0.5 rounded bg-zinc-800 hover:bg-zinc-700 disabled:opacity-50 font-mono text-[11px]">{delta}f</button>
-                            ))}
-                            <button type="button" disabled={seamBusyId === shot.id || endTrim === 0} onClick={() => handlePreviewSeam(shot, trim, 0, xfade)} className="px-1.5 py-0.5 rounded bg-zinc-800 hover:bg-zinc-700 disabled:opacity-40 text-[11px]">0</button>
-                            {[1, 6].map((delta) => (
-                              <button key={`pe+${delta}`} type="button" disabled={seamBusyId === shot.id} onClick={() => handlePreviewSeam(shot, trim, endTrim + delta, xfade)} className="px-1.5 py-0.5 rounded bg-zinc-800 hover:bg-zinc-700 disabled:opacity-50 font-mono text-[11px]">+{delta}f</button>
-                            ))}
+                  {canTuneSeam && (() => {
+                    const prevShot = project.shots[shotIdx - 1];
+                    const updateSeamLocal = (nextTrim: number, nextEnd: number, nextXf: number) => {
+                      const ct = Math.max(-60, Math.min(60, Math.round(nextTrim)));
+                      const ce = Math.max(-60, Math.min(60, Math.round(nextEnd)));
+                      const cx = Math.max(0, Math.min(48, Math.round(nextXf)));
+                      setProject((prev) =>
+                        prev
+                          ? {
+                              ...prev,
+                              shots: prev.shots.map((s) =>
+                                s.id === shot.id
+                                  ? { ...s, seam_trim_frames: ct, seam_end_trim_frames: ce, seam_crossfade_frames: cx }
+                                  : s,
+                              ),
+                            }
+                          : prev,
+                      );
+                    };
+                    return (
+                    <div className="rounded-lg border border-amber-500/25 bg-amber-950/15 p-3 space-y-2.5 text-xs">
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 items-end">
+                        <label className="block space-y-1">
+                          <span className="text-[11px] font-medium text-amber-200">
+                            Trim end of #{prevShot?.index ?? shotIdx} (frames)
                           </span>
-                          <span className="text-amber-200 font-medium inline-flex items-center gap-1">
-                            Next Start <span className="font-mono text-zinc-300">({effectiveOverlap}f)</span>:
-                            {[-6, -1].map((delta) => (
-                              <button key={`ns${delta}`} type="button" disabled={seamBusyId === shot.id} onClick={() => handlePreviewSeam(shot, trim + delta, endTrim, xfade)} className="px-1.5 py-0.5 rounded bg-zinc-800 hover:bg-zinc-700 disabled:opacity-50 font-mono text-[11px]">{delta}f</button>
-                            ))}
-                            <button type="button" disabled={seamBusyId === shot.id || trim === 0} onClick={() => handlePreviewSeam(shot, 0, endTrim, xfade)} className="px-1.5 py-0.5 rounded bg-zinc-800 hover:bg-zinc-700 disabled:opacity-40 text-[11px]">0</button>
-                            {[1, 6].map((delta) => (
-                              <button key={`ns+${delta}`} type="button" disabled={seamBusyId === shot.id} onClick={() => handlePreviewSeam(shot, trim + delta, endTrim, xfade)} className="px-1.5 py-0.5 rounded bg-zinc-800 hover:bg-zinc-700 disabled:opacity-50 font-mono text-[11px]">+{delta}f</button>
-                            ))}
+                          <div className="flex items-center gap-1">
+                            <button
+                              type="button"
+                              disabled={seamBusyId === shot.id}
+                              onClick={() => updateSeamLocal(trim, endTrim - 1, xfade)}
+                              className="px-2 py-1 rounded bg-zinc-800 hover:bg-zinc-700 disabled:opacity-40 font-mono"
+                            >−</button>
+                            <input
+                              type="number"
+                              min={-60}
+                              max={60}
+                              value={endTrim}
+                              onChange={(e) => updateSeamLocal(trim, Number(e.target.value) || 0, xfade)}
+                              className="w-full min-w-0 bg-zinc-950 border border-zinc-700 focus:border-amber-400 rounded px-2 py-1 text-center font-mono"
+                            />
+                            <button
+                              type="button"
+                              disabled={seamBusyId === shot.id}
+                              onClick={() => updateSeamLocal(trim, endTrim + 1, xfade)}
+                              className="px-2 py-1 rounded bg-zinc-800 hover:bg-zinc-700 disabled:opacity-40 font-mono"
+                            >+</button>
+                          </div>
+                        </label>
+
+                        <label className="block space-y-1">
+                          <span className="text-[11px] font-medium text-sky-200">
+                            Fade overlap (0 = hard cut)
                           </span>
-                          <span className="text-sky-200 font-medium inline-flex items-center gap-1">
-                            Fade:
-                            {[0, 2, 4, 6].map((frames) => (
-                              <button
-                                key={`xf${frames}`}
-                                type="button"
-                                disabled={seamBusyId === shot.id}
-                                onClick={() => handlePreviewSeam(shot, trim, endTrim, frames)}
-                                className={`px-1.5 py-0.5 rounded font-mono text-[11px] border ${
-                                  xfade === frames
-                                    ? 'bg-sky-500/30 border-sky-400 text-sky-100'
-                                    : 'bg-zinc-800 border-zinc-700 text-zinc-300 hover:bg-zinc-700'
-                                }`}
-                              >
-                                {frames}f
-                              </button>
-                            ))}
+                          <div className="flex items-center gap-1">
+                            <button
+                              type="button"
+                              disabled={seamBusyId === shot.id || xfade <= 0}
+                              onClick={() => updateSeamLocal(trim, endTrim, xfade - 1)}
+                              className="px-2 py-1 rounded bg-zinc-800 hover:bg-zinc-700 disabled:opacity-40 font-mono"
+                            >−</button>
+                            <input
+                              type="number"
+                              min={0}
+                              max={48}
+                              value={xfade}
+                              onChange={(e) => updateSeamLocal(trim, endTrim, Number(e.target.value) || 0)}
+                              className="w-full min-w-0 bg-zinc-950 border border-zinc-700 focus:border-sky-400 rounded px-2 py-1 text-center font-mono"
+                            />
+                            <button
+                              type="button"
+                              disabled={seamBusyId === shot.id || xfade >= 48}
+                              onClick={() => updateSeamLocal(trim, endTrim, xfade + 1)}
+                              className="px-2 py-1 rounded bg-zinc-800 hover:bg-zinc-700 disabled:opacity-40 font-mono"
+                            >+</button>
+                          </div>
+                        </label>
+
+                        <label className="block space-y-1">
+                          <span className="text-[11px] font-medium text-amber-200">
+                            Trim start of #{shot.index} (frames)
                           </span>
+                          <div className="flex items-center gap-1">
+                            <button
+                              type="button"
+                              disabled={seamBusyId === shot.id || effectiveOverlap <= 0}
+                              onClick={() => updateSeamLocal(trim - 1, endTrim, xfade)}
+                              className="px-2 py-1 rounded bg-zinc-800 hover:bg-zinc-700 disabled:opacity-40 font-mono"
+                            >−</button>
+                            <input
+                              type="number"
+                              min={0}
+                              max={120}
+                              value={effectiveOverlap}
+                              onChange={(e) => {
+                                const target = Math.max(0, Math.min(120, Math.round(Number(e.target.value) || 0)));
+                                updateSeamLocal(target - shot.overlap_frames, endTrim, xfade);
+                              }}
+                              className="w-full min-w-0 bg-zinc-950 border border-zinc-700 focus:border-amber-400 rounded px-2 py-1 text-center font-mono"
+                            />
+                            <button
+                              type="button"
+                              disabled={seamBusyId === shot.id || effectiveOverlap >= 120}
+                              onClick={() => updateSeamLocal(trim + 1, endTrim, xfade)}
+                              className="px-2 py-1 rounded bg-zinc-800 hover:bg-zinc-700 disabled:opacity-40 font-mono"
+                            >+</button>
+                          </div>
+                        </label>
+                      </div>
+
+                      <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                        <span className="text-[11px] font-mono text-zinc-400">
+                          #{prevShot?.index ?? shotIdx} end {endTrim >= 0 ? `−${endTrim}f` : `+${Math.abs(endTrim)}f`}
+                          {' → '}
+                          {xfade === 0 ? '0f hard cut' : `${xfade}f crossfade`}
+                          {' → '}
+                          #{shot.index} start −{effectiveOverlap}f
+                        </span>
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            disabled={seamBusyId === shot.id || (trim === 0 && endTrim === 0 && xfade === 0)}
+                            onClick={() => updateSeamLocal(0, 0, 0)}
+                            className="px-2 py-1 rounded bg-zinc-800 hover:bg-zinc-700 disabled:opacity-40 text-[11px]"
+                          >
+                            Reset
+                          </button>
+                          <button
+                            type="button"
+                            disabled={seamBusyId === shot.id}
+                            onClick={() => handlePreviewSeam(shot, trim, endTrim, xfade)}
+                            className="px-2.5 py-1 rounded bg-amber-500/25 hover:bg-amber-500/40 border border-amber-400/50 text-amber-100 font-medium inline-flex items-center gap-1"
+                          >
+                            {seamBusyId === shot.id ? <><Loader2 className="w-3 h-3 animate-spin" /> Building…</> : <><Play className="w-3 h-3" /> Save &amp; Preview</>}
+                          </button>
                         </div>
-                        <button
-                          type="button"
-                          disabled={seamBusyId === shot.id}
-                          onClick={() => handlePreviewSeam(shot, trim, endTrim, xfade)}
-                          className="px-2.5 py-0.5 rounded bg-amber-500/25 hover:bg-amber-500/40 border border-amber-400/50 text-amber-100 font-medium inline-flex items-center gap-1"
-                        >
-                          {seamBusyId === shot.id ? <><Loader2 className="w-3 h-3 animate-spin" /> Building…</> : <><Play className="w-3 h-3" /> Preview Seam</>}
-                        </button>
                       </div>
                       {seamPreviews[shot.id] && (
                         <video
@@ -2530,7 +2615,8 @@ export default function App() {
                         />
                       )}
                     </div>
-                  )}
+                    );
+                  })()}
                   {shot.takes.length === 0 ? (
                     <div className="rounded border border-dashed border-zinc-700 p-5 text-center text-xs text-zinc-500">No takes have been submitted for this shot.</div>
                   ) : (
