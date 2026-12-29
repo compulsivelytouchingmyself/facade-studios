@@ -116,10 +116,13 @@ if ! "$PY" -c "import torchaudio" >/dev/null 2>&1; then
     echo "[facade] Installing matching torchaudio==${TORCH_BASE} (${TORCH_CU:-pypi}) with --no-deps..."
     if [[ -n "$TORCH_CU" ]]; then
       "$PIP" install --no-cache-dir --force-reinstall --no-deps "torchaudio==${TORCH_BASE}" --index-url "https://download.pytorch.org/whl/${TORCH_CU}" \
+        || "$PIP" install --no-cache-dir --force-reinstall --no-deps torchaudio --index-url "https://download.pytorch.org/whl/${TORCH_CU}" \
         || "$PIP" install --no-cache-dir --no-deps "torchaudio==${TORCH_BASE}" \
-        || echo "[facade] WARNING: Could not install matching torchaudio==${TORCH_BASE}"
+        || "$PIP" install --no-cache-dir --no-deps torchaudio \
+        || echo "[facade] WARNING: Could not install torchaudio for torch==${TORCH_BASE}+${TORCH_CU}"
     else
       "$PIP" install --no-cache-dir --force-reinstall --no-deps "torchaudio==${TORCH_BASE}" \
+        || "$PIP" install --no-cache-dir --no-deps torchaudio \
         || echo "[facade] WARNING: Could not install matching torchaudio==${TORCH_BASE}"
     fi
   fi
