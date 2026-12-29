@@ -2596,33 +2596,61 @@ def preview_shot_seam(project_id: str, shot_id: str, payload: dict):
     p2 = seam_dir / "_seam_cur.mp4"
     out_mp4 = seam_dir / "seam_preview.mp4"
 
+    dims = [d for src in (prev_src, cur_src) if (d := _probe_video_dimensions(src)) is not None]
+    target_size: Optional[tuple[int, int]] = None
+    if dims:
+        max_w = max(w for w, _ in dims)
+        max_h = max(h for _, h in dims)
+        target_size = (max_w + (max_w % 2), max_h + (max_h % 2))
+
     def _cut_piece(src: Path, dst: Path, f_start: int, f_end: int) -> None:
-        vf = f"trim=start_frame={f_start}:end_frame={f_end},setpts=PTS-STARTPTS,fps={fps}"
+        vf_parts = [f"trim=start_frame={f_start}:end_frame={f_end}", "setpts=PTS-STARTPTS", f"fps={fps}"]
+        if target_size and target_size[0] > 0 and target_size[1] > 0:
+            tw, th = target_size
+            vf_parts.extend([
+                f"scale={tw}:{th}:force_original_aspect_ratio=decrease",
+                f"pad={tw}:{th}:(ow-iw)/2:(oh-ih)/2",
+                "setsar=1",
+            ])
+        else:
+            vf_parts.append("setsar=1")
+        vf = ",".join(vf_parts)
         t_start = f_start / float(fps)
         t_end = f_end / float(fps)
         dur = max(0.05, t_end - t_start)
         cmd = ["ffmpeg", "-y", "-i", str(src)]
         if _has_audio_stream(src):
-            af = f"atrim=start={t_start:.6f}:end={t_end:.6f},asetpts=PTS-STARTPTS,aresample=48000"
+            af = (
+                f"atrim=start={t_start:.6f}:end={t_end:.6f},"
+                "asetpts=PTS-STARTPTS,"
+                "aformat=sample_rates=48000:channel_layouts=stereo"
+            )
             cmd.extend(["-vf", vf, "-af", af, "-map", "0:v:0", "-map", "0:a:0", "-c:a", "aac", "-b:a", "192k", "-ac", "2", "-ar", "48000", "-t", f"{dur:.6f}"])
         else:
             cmd.extend(["-f", "lavfi", "-t", f"{dur:.6f}", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000", "-vf", vf, "-map", "0:v:0", "-map", "1:a:0", "-c:a", "aac", "-b:a", "192k", "-ac", "2", "-ar", "48000", "-shortest"])
         cmd.extend(["-c:v", "libx264", "-preset", "ultrafast", "-crf", "18", "-pix_fmt", "yuv420p", "-r", str(fps), str(dst)])
-        subprocess.run(cmd, check=True, capture_output=True)
+        _run_ffmpeg(cmd, label="Cut seam preview piece")
 
     _cut_piece(prev_src, p1, prev_start, prev_end)
     _cut_piece(cur_src, p2, cur_start, cur_end)
+    v_norm = (
+        f"[0:v:0]settb=AVTB,fps={fps},setsar=1,format=yuv420p[vn0];"
+        f"[1:v:0]settb=AVTB,fps={fps},setsar=1,format=yuv420p[vn1];"
+        f"[0:a:0]aformat=sample_rates=48000:channel_layouts=stereo[an0];"
+        f"[1:a:0]aformat=sample_rates=48000:channel_layouts=stereo[an1];"
+    )
     if xfade_val > 0:
         p1_dur = max(0.1, (prev_end - prev_start) / float(fps))
         xf_dur = min(p1_dur * 0.4, xfade_val / float(fps))
         xf_offset = max(0.0, p1_dur - xf_dur)
         fc = (
-            f"[0:v:0][1:v:0]xfade=transition=fade:duration={xf_dur:.6f}:offset={xf_offset:.6f}[vout];"
-            f"[0:a:0][1:a:0]acrossfade=d={xf_dur:.6f}:c1=tri:c2=tri[aout]"
+            f"{v_norm}"
+            f"[vn0][vn1]xfade=transition=fade:duration={xf_dur:.6f}:offset={xf_offset:.6f}[vout];"
+            f"[an0][an1]acrossfade=d={xf_dur:.6f}:c1=tri:c2=tri[aout]"
         )
     else:
-        fc = "[0:v:0][1:v:0]concat=n=2:v=1:a=0[vout];[0:a:0][1:a:0]concat=n=2:v=0:a=1[aout]"
-    subprocess.run(
+        fc = f"{v_norm}[vn0][vn1]concat=n=2:v=1:a=0[vout];[an0][an1]concat=n=2:v=0:a=1[aout]"
+    _run_ffmpeg(
         [
             "ffmpeg", "-y", "-i", str(p1), "-i", str(p2),
             "-filter_complex", fc,
@@ -2631,8 +2659,7 @@ def preview_shot_seam(project_id: str, shot_id: str, payload: dict):
             "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
             str(out_mp4),
         ],
-        check=True,
-        capture_output=True,
+        label="Render seam preview",
     )
     p1.unlink(missing_ok=True)
     p2.unlink(missing_ok=True)
