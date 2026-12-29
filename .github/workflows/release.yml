@@ -1,0 +1,66 @@
+name: Build Release Assets
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to create or update (e.g. v1.0.0)"
+        required: true
+        default: "v1.0.0"
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows-exe:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compile FacadeStudiosLauncher.exe
+        shell: pwsh
+        run: |
+          $csc = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
+          if (-not (Test-Path $csc)) { throw "csc.exe not found at $csc" }
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          & $csc /nologo /target:exe /optimize+ /out:dist\FacadeStudiosLauncher.exe deploy\launcher\FacadeStudiosLauncher.cs
+          if ($LASTEXITCODE -ne 0) { throw "Compilation failed." }
+          Get-Item dist\FacadeStudiosLauncher.exe
+
+      - name: Upload EXE artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-launcher
+          path: dist/FacadeStudiosLauncher.exe
+
+  publish-release:
+    needs: build-windows-exe
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download EXE artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-launcher
+          path: dist
+
+      - name: Copy install.sh into release assets
+        run: cp install.sh dist/install.sh
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.inputs.tag || github.ref_name }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/FacadeStudiosLauncher.exe dist/install.sh --clobber
+          else
+            gh release create "$TAG" dist/FacadeStudiosLauncher.exe dist/install.sh \
+              --title "Facade Studios $TAG" \
+              --notes "Download **FacadeStudiosLauncher.exe** (Windows) or **install.sh** (Linux cloud GPU instance)." \
+              --generate-notes
+          fi
