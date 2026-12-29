@@ -260,9 +260,13 @@ export default function App() {
     setIdeaInput(stripWholePromptQuotes(activeShot?.user_prompt || activeShot?.yolo_original_prompt || ''));
   }, [activeShot?.id]);
 
+  const refreshEpochRef = useRef(0);
+
   const refreshAll = async (selectedProjId?: string) => {
+    const epoch = ++refreshEpochRef.current;
     try {
       const [st, list, studio] = await Promise.all([api.getStatus(), api.listProjects(), api.getStudioSettings()]);
+      if (epoch !== refreshEpochRef.current) return;
       setStatus(st);
       setProjects(list);
       setStudioSettings(studio);
@@ -278,20 +282,22 @@ export default function App() {
         // ignore storage errors
       }
       const listIds = new Set(list.map((item) => item.id));
+      const currentId = projectRef.current?.id;
       const targetId =
         (selectedProjId && listIds.has(selectedProjId) ? selectedProjId : '') ||
-        (project?.id && listIds.has(project.id) ? project.id : '') ||
+        (currentId && listIds.has(currentId) ? currentId : '') ||
         (savedProjId && listIds.has(savedProjId) ? savedProjId : '') ||
         list[0]?.id;
       if (targetId) {
         const p = await api.getProject(targetId);
+        if (epoch !== refreshEpochRef.current) return;
         setProject(p);
         setProjectPromptInput(p.project_prompt || '');
         setReferenceScopeInput(p.reference_scope || 'shot');
         setLockedSeedInput(p.locked_seed != null ? String(p.locked_seed) : '');
-        if (!activeShotId && p.shots.length > 0) {
-          const restoredShot = savedShotId ? p.shots.find((s) => s.id === savedShotId) : undefined;
-          setActiveShotId((restoredShot || p.shots[0]).id);
+        if (!activeShotId || selectedProjId) {
+          const restoredShot = !selectedProjId && savedShotId ? p.shots.find((s) => s.id === savedShotId) : undefined;
+          setActiveShotId((restoredShot || p.shots[0])?.id || null);
         }
       }
       if (st.gpu) {
@@ -316,9 +322,14 @@ export default function App() {
           (shot) => shot.status === 'rendering' || shot.takes.some((take) => take.status === 'queued' || take.status === 'running'),
         );
         if (currentProject?.id && (st.active_render.state === 'rendering' || st.queue_depth > 0 || projectHasPendingWork)) {
-          const serverProj = await api.getProject(currentProject.id);
+          const requestedId = currentProject.id;
+          const serverProj = await api.getProject(requestedId);
           setProject((prev) => {
-            if (!prev || prev.id !== serverProj.id || dirtyShotIdsRef.current.size === 0) {
+            // Never let a stale background poll flip the user back to a previously selected project.
+            if (!prev || prev.id !== requestedId || prev.id !== serverProj.id) {
+              return prev;
+            }
+            if (dirtyShotIdsRef.current.size === 0) {
               return serverProj;
             }
             const localById = new Map(prev.shots.map((s) => [s.id, s]));
@@ -343,7 +354,7 @@ export default function App() {
       }
     }, 3000);
     return () => clearInterval(timer);
-  }, [project?.id]);
+  }, []);
 
   useEffect(() => {
     const clock = window.setInterval(() => setClockNow(Date.now()), 1000);
