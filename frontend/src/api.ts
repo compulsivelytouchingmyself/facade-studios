@@ -198,6 +198,8 @@ export const api = {
   getProject: (id: string) => jsonFetch<Project>(`/api/projects/${id}`),
   shotAudioPreviewUrl: (projectId: string, shotId: string) =>
     `/api/projects/${projectId}/shots/${shotId}/audio-preview`,
+  deleteTake: (projectId: string, shotId: string, takeId: string) =>
+    jsonFetch<Project>(`/api/projects/${projectId}/shots/${shotId}/takes/${takeId}`, { method: 'DELETE' }),
   takePreviewUrl: (projectId: string, shotId: string, takeId: string) =>
     `/api/projects/${projectId}/shots/${shotId}/takes/${takeId}/preview`,
 

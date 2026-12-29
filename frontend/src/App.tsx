@@ -606,6 +606,16 @@ export default function App() {
     }
   };
 
+  const handleDismissTake = async (shotId: string, takeId: string) => {
+    if (!project) return;
+    try {
+      const p = await api.deleteTake(project.id, shotId, takeId);
+      setProject(p);
+    } catch (e: any) {
+      setErrorMsg(e.message);
+    }
+  };
+
   const handleTakesPerRenderChange = async (value: number) => {
     if (!project) return;
     const count = Math.max(1, Math.min(8, Math.round(value)));
@@ -2056,12 +2066,22 @@ export default function App() {
                               {take.status}
                             </span>
                             {take.status === 'failed' && (
-                              <button
-                                onClick={() => handleRetryShot(activeShot.id, 1)}
-                                className="px-1.5 py-0.5 rounded bg-rose-500/20 hover:bg-rose-500/35 text-rose-200 border border-rose-500/40 text-[10px] inline-flex items-center gap-1"
-                              >
-                                <RotateCcw className="w-2.5 h-2.5" /> Retry
-                              </button>
+                              <>
+                                <button
+                                  onClick={() => handleRetryShot(activeShot.id, 1)}
+                                  className="px-1.5 py-0.5 rounded bg-rose-500/20 hover:bg-rose-500/35 text-rose-200 border border-rose-500/40 text-[10px] inline-flex items-center gap-1"
+                                >
+                                  <RotateCcw className="w-2.5 h-2.5" /> Retry
+                                </button>
+                                <button
+                                  onClick={() => handleDismissTake(activeShot.id, take.id)}
+                                  className="p-0.5 rounded bg-zinc-800 hover:bg-zinc-700 text-zinc-300 hover:text-white border border-zinc-700"
+                                  title="Dismiss failed take"
+                                  aria-label="Dismiss failed take"
+                                >
+                                  <X className="w-3 h-3" />
+                                </button>
+                              </>
                             )}
                           </span>
                         </div>
@@ -2657,7 +2677,10 @@ export default function App() {
                             </div>
                           )}
                           {take.status === 'failed' && (
-                            <button onClick={() => handleRetryShot(shot.id, 1)} className="w-full py-1 rounded bg-rose-500/20 hover:bg-rose-500/35 text-rose-200 border border-rose-500/40 text-xs flex items-center justify-center gap-1"><RotateCcw className="w-3 h-3" /> Retry Take</button>
+                            <div className="flex gap-1.5">
+                              <button onClick={() => handleRetryShot(shot.id, 1)} className="flex-1 py-1 rounded bg-rose-500/20 hover:bg-rose-500/35 text-rose-200 border border-rose-500/40 text-xs flex items-center justify-center gap-1"><RotateCcw className="w-3 h-3" /> Retry Take</button>
+                              <button onClick={() => handleDismissTake(shot.id, take.id)} className="px-2 py-1 rounded bg-zinc-800 hover:bg-zinc-700 text-zinc-300 hover:text-white border border-zinc-700 text-xs flex items-center justify-center" title="Dismiss failed take" aria-label="Dismiss failed take"><X className="w-3.5 h-3.5" /></button>
+                            </div>
                           )}
                         </div>
                       ))}

@@ -2287,6 +2287,44 @@ async def stop_all_renders():
     }
 
 
+@app.delete("/api/projects/{project_id}/shots/{shot_id}/takes/{take_id}", response_model=Project)
+def delete_take(project_id: str, shot_id: str, take_id: str):
+    """Remove a failed/cancelled/unwanted take card and its disk artifacts."""
+    proj = load_project(project_id)
+    shot = next((s for s in proj.shots if s.id == shot_id), None)
+    if not shot:
+        raise HTTPException(status_code=404, detail="Shot not found")
+    target = next((t for t in shot.takes if t.id == take_id), None)
+    if not target:
+        raise HTTPException(status_code=404, detail="Take not found")
+    if target.status == "running":
+        raise HTTPException(status_code=409, detail="Cannot dismiss a take that is currently running.")
+
+    for raw_path in (target.video_path, target.last_frame_path, target.upscaled_video_path):
+        if raw_path:
+            p = Path(raw_path)
+            p.unlink(missing_ok=True)
+            if p.suffix.lower() == ".mp4":
+                p.with_name(f"{p.stem}_proxy480.mp4").unlink(missing_ok=True)
+
+    shot.takes = [t for t in shot.takes if t.id != take_id]
+    if shot.approved_take_id == take_id:
+        shot.approved_take_id = None
+
+    if shot.approved_take_id:
+        shot.status = "approved"
+    elif any(t.status == "completed" for t in shot.takes):
+        shot.status = "ready"
+    elif any(t.status in {"queued", "running"} for t in shot.takes):
+        shot.status = "rendering"
+    elif any(t.status == "failed" for t in shot.takes):
+        shot.status = "failed"
+    else:
+        shot.status = "draft"
+
+    return save_project(proj)
+
+
 @app.post("/api/projects/{project_id}/shots/{shot_id}/approve", response_model=Project)
 async def approve_take(project_id: str, shot_id: str, req: ApproveTakeRequest):
     proj = load_project(project_id)
