@@ -2072,7 +2072,7 @@ export default function App() {
                             className="w-full rounded bg-black max-h-52 h-40"
                           />
                         ) : (
-                          <div className="h-36 rounded bg-zinc-950 flex items-center justify-center text-xs text-zinc-500">
+                          <div className={`h-36 rounded bg-zinc-950 p-2.5 text-xs ${take.error ? 'overflow-auto break-words text-left text-rose-300' : 'flex items-center justify-center text-zinc-500'}`}>
                             {take.error ? `Error: ${take.error}` : take.status}
                           </div>
                         )}
@@ -2648,7 +2648,7 @@ export default function App() {
                               className="w-full rounded bg-black max-h-64 h-44"
                             />
                           ) : (
-                            <div className="h-40 rounded bg-zinc-900 flex items-center justify-center px-3 text-center text-xs text-zinc-500">{take.error ? `Error: ${take.error}` : take.status}</div>
+                            <div className={`h-40 rounded bg-zinc-900 px-3 py-2 text-xs ${take.error ? 'overflow-auto break-words text-left text-rose-300' : 'flex items-center justify-center text-center text-zinc-500'}`}>{take.error ? `Error: ${take.error}` : take.status}</div>
                           )}
                           {take.status === 'completed' && shot.approved_take_id !== take.id && (
                             <div className="flex gap-1.5">
