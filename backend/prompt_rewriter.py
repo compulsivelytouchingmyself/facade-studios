@@ -557,15 +557,32 @@ async def rewrite_prompt(
     return sections, compile_sections_to_prompt(sections), "structured_template"
 
 
-CREATIVE_EXPAND_SYSTEM_PROMPT = """You are a concise, visual film director expanding a brief shot idea into a vivid, camera-ready paragraph for a video model.
+CREATIVE_EXPAND_SYSTEM_PROMPT = """You are a careful shot editor. The current shot idea is the director's decision. Make only a light descriptive pass.
 Rules:
-- Output ONLY one tight cinematic paragraph (roughly 80 to 130 words). No markdown headers, no bullet points, no quotes around the whole response, no meta-commentary.
+- Output ONLY one concise paragraph. Keep short shots short. Return an already precise idea unchanged. No markdown headers, no bullet points, no quotes around the whole response, no meta-commentary.
 - It is urgently critical that you do not use extra quotation marks. Quotation marks are permitted only to mark literal dialogue spoken by a character. Never quote camera direction, staging, project direction, visual description, or the complete response.
 - Expand only the scene description. Dialogue is supplied in a separate field; do not repeat, rewrite, embellish, or include it in your response.
-- Add concrete visual texture, lighting, atmosphere, subject blocking, micro-actions, lens feel, and camera movement.
+- Preserve who does what to whom, action order, timing, location, framing, camera motion, emotional intent, exclusions and negations. Keep stillness and silence when requested.
+- Add at most two subtle details of texture or lighting consistent with the shot. Never invent actions, reactions, people, props, motives, cuts, or camera moves.
+- Copy every @name tag from the current shot exactly, including case, punctuation within the tag, repetitions and order. Keep each tag attached to its original action. Never add tags from context, replace tags with pronouns, or expand them into picture or subject labels.
 - Preserve any exact spoken words, lyrics, or on-screen text from the user's request verbatim—never invent extra dialogue or text.
-- If a previous shot prompt is provided, maintain visual and narrative continuity (especially for seamless continuations).
+- Project direction and previous shots supply background only. Use compatible visual details for continuity. Never carry over events or override the current shot.
 - Never output section labels like "Subject Definitions:" or "Detailed Description:"—that formatting happens in the next stage."""
+
+
+# Preserve repeated mentions and their order. Ignore email addresses.
+_CREATIVE_TAG = re.compile(r"(?<![\w@])@[\w]+(?:-[\w]+)*")
+_H3_LABEL = re.compile(r"<(?:Picture|Subject|Audio|Video)\s+\d+>", re.I)
+
+
+class CreativeEditError(ValueError):
+    """An unsafe edit should leave the original shot intact."""
+
+
+def validate_creative_edit(idea: str, text: str) -> None:
+    for pattern in (_CREATIVE_TAG, _H3_LABEL):
+        if pattern.findall(idea) != pattern.findall(text):
+            raise CreativeEditError("Reference tags changed. Your original shot has been kept.")
 
 
 async def creative_expand_prompt(
@@ -606,6 +623,9 @@ async def creative_expand_prompt(
         context_lines.append(f"Active style/LoRA cues: {', '.join(lora_names)}")
     if dialogue_lines(dialogue):
         context_lines.append("Separate literal dialogue exists and must not be repeated in the scene-description response.")
+    tags = _CREATIVE_TAG.findall(idea)
+    if tags:
+        context_lines.append("Exact tag sequence required in this shot: " + " ".join(tags))
     context_lines.append(f"Shot idea to expand: {idea.strip()}")
 
     async with httpx.AsyncClient(timeout=60.0) as client:
@@ -617,12 +637,16 @@ async def creative_expand_prompt(
                     {"role": "system", "content": CREATIVE_EXPAND_SYSTEM_PROMPT},
                     {"role": "user", "content": "\n".join(context_lines)},
                 ],
-                "temperature": 0.7,
+                "temperature": 0.35,
                 "max_tokens": clamped_tokens,
             },
         )
         resp.raise_for_status()
-        text = _clean_model_output(resp.json()["choices"][0]["message"]["content"].strip())
+        choice = resp.json()["choices"][0]
+        if choice.get("finish_reason") == "length":
+            raise CreativeEditError("Expansion was cut off. Your original shot has been kept.")
+        text = _clean_model_output(choice["message"]["content"].strip())
         if not text:
             raise RuntimeError("Creative expander returned an empty response.")
+        validate_creative_edit(idea, text)
         return text

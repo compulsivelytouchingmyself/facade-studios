@@ -94,6 +94,7 @@ from prompt_rewriter import (
     COMFY_REWRITER_REF2VA,
     COMFY_REWRITER_REPO,
     compile_sections_to_prompt,
+    CreativeEditError,
     creative_expand_prompt,
     enforce_exclusive_audio,
     rewrite_prompt,
@@ -2114,6 +2115,8 @@ async def api_creative_expand_prompt(req: CreativeExpandRequest):
             max_tokens=req.max_tokens,
         )
         return {"expanded_prompt": expanded, "source": "gemma3", "max_tokens": req.max_tokens}
+    except CreativeEditError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"Creative expander could not be started or reached at {CREATIVE_BASE_URL}: {exc}")
 

@@ -186,6 +186,9 @@ export default function App() {
   const [ideaInput, setIdeaInput] = useState('');
   const [inspectedPrompt, setInspectedPrompt] = useState<{ takeId: string; prompt: string } | null>(null);
   const [rewriting, setRewriting] = useState(false);
+  const [creativeEdit, setCreativeEdit] = useState<{
+    projectId: string; shotId: string; original: string; suggestion: string;
+  } | null>(null);
   const [expandingCreative, setExpandingCreative] = useState(false);
   const [saving, setSaving] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -537,6 +540,7 @@ export default function App() {
       setErrorMsg('Enter a short shot idea before clicking Creative Expand.');
       return;
     }
+    setCreativeEdit(null);
     setExpandingCreative(true);
     try {
       setErrorMsg(null);
@@ -562,9 +566,9 @@ export default function App() {
         max_tokens: 220,
       });
       const expandedPrompt = stripWholePromptQuotes(res.expanded_prompt);
-      setIdeaInput(expandedPrompt);
-      const updated = { ...activeShot, user_prompt: expandedPrompt };
-      await saveActiveShot(updated);
+      setCreativeEdit({
+        projectId: project.id, shotId: activeShot.id, original: ideaInput, suggestion: expandedPrompt,
+      });
     } catch (e: any) {
       setErrorMsg(`Creative expand failed: ${e.message}`);
     } finally {
@@ -2007,7 +2011,7 @@ export default function App() {
                         onClick={handleCreativeExpand}
                         disabled={expandingCreative || rewriting}
                         className="px-3 py-1.5 rounded bg-emerald-600/85 hover:bg-emerald-500 disabled:opacity-40 text-xs font-medium flex items-center justify-center gap-1.5"
-                        title="Uses Gemma 3 4B (capped at 220 tokens) with project direction & previous shot context to add creative detail"
+                        title="Preview a light edit that keeps your reference tags and shot direction"
                       >
                         <Sparkles className="w-3.5 h-3.5" /> {expandingCreative ? 'Expanding…' : 'Creative Expand'}
                       </button>
@@ -2021,6 +2025,24 @@ export default function App() {
                       </button>
                     </div>
                   </div>
+
+                  {creativeEdit && creativeEdit.projectId === project.id &&
+                    creativeEdit.shotId === activeShot.id && creativeEdit.original === ideaInput && (
+                    <div className="rounded border border-emerald-800 bg-zinc-950 p-3 text-sm" aria-live="polite">
+                      <div className="text-xs font-medium text-emerald-300">Suggested edit</div>
+                      <p className="my-2 whitespace-pre-wrap">{creativeEdit.suggestion}</p>
+                      <div className="flex gap-3 text-xs">
+                        <button className="rounded bg-emerald-700 px-3 py-1.5 hover:bg-emerald-600"
+                          onClick={() => {
+                            setIdeaInput(creativeEdit.suggestion);
+                            updateActiveShot({ user_prompt: creativeEdit.suggestion });
+                            setCreativeEdit(null);
+                          }}>Use edit</button>
+                        <button className="text-zinc-300 hover:text-white"
+                          onClick={() => setCreativeEdit(null)}>Keep original</button>
+                      </div>
+                    </div>
+                  )}
 
                   <label className="block space-y-1 text-xs">
                     <span className="flex items-center justify-between gap-2 text-zinc-400">
