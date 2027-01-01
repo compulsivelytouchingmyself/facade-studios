@@ -3,6 +3,11 @@ from __future__ import annotations
 from typing import Literal, Optional
 from pydantic import BaseModel, Field
 
+if __package__:
+    from .generation_modes import Mode
+else:
+    from generation_modes import Mode
+
 
 class AssetItem(BaseModel):
     id: str
@@ -66,6 +71,7 @@ class Shot(BaseModel):
     seam_crossfade_frames: int = 0  # Optional micro-crossfade at the cut (0, 2, 4, or 6 frames)
     megapixels: float = 0.6
     aspect_ratio: str = "16:9 (Widescreen)"
+    generation_mode: Optional[Mode] = None
     steps: int = 8
     sampler: str = "lcm"
     scheduler: str = "beta57"
@@ -244,6 +250,7 @@ class YoloRunRequest(BaseModel):
     shots: list[YoloShotItem]
     megapixels: float = 0.6
     aspect_ratio: str = "16:9 (Widescreen)"
+    generation_mode: Optional[Mode] = None
     steps: int = 8
     overlap_frames: int = 39
     use_album_slice: bool = True

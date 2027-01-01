@@ -263,6 +263,8 @@ for repo, filename, target_dir in models:
         dest.symlink_to(downloaded)
 PY
 
+"$PY" "$STUDIO_DIR/backend/generation_modes.py" "$COMFY_DIR/models"
+
 # 4. Install the local llama.cpp runtime (Creative Expander always uses Gemma 3;
 #    the legacy 27B prompt rewriter GGUF is only downloaded when H3_PROMPT_REWRITER_BACKEND=llama).
 LLAMA_RELEASE="${LLAMA_RELEASE:-b13572}"

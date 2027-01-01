@@ -528,6 +528,8 @@ def update(*, remote: str, branch: str | None, dry_run: bool, extras: bool = Fal
         announce("git", "Fast-forwarding the working checkout.")
         run(["git", "merge", "--ff-only", f"{remote}/{branch}"])
         install_and_build()
+        models_root = Path(os.environ.get("H3_COMFY_DIR", "/workspace/ComfyUI")).expanduser() / "models"
+        run([sys.executable, str(BACKEND_DIR / "generation_modes.py"), str(models_root)])
         reconcile_supervisor_config()
         refreshed_core = refresh_comfy_core()
         refreshed_comfy = refresh_h3_comfy_extension()
