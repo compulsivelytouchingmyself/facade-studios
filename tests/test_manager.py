@@ -3,6 +3,8 @@ import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from unittest.mock import patch
+
 from manager import cli
 
 
@@ -60,6 +62,24 @@ class ManagerTests(unittest.TestCase):
             self.assertTrue(studio.with_suffix(".conf.pre-creative-8012").is_file())
 
             self.assertEqual(cli.reconcile_supervisor_config(conf_dir), [])
+
+    def test_ensure_arm64_torchaudio_skips_x86_64(self):
+        with patch.object(cli.platform, "machine", return_value="x86_64"), patch.object(
+            cli.subprocess, "run"
+        ) as probe_mock, patch.object(cli, "run") as run_mock:
+            self.assertFalse(cli.ensure_arm64_torchaudio())
+        probe_mock.assert_not_called()
+        run_mock.assert_not_called()
+
+    def test_ensure_arm64_torchaudio_installs_via_plain_pip_when_missing(self):
+        failed_probe = type("Res", (), {"returncode": 1})()
+        with patch.object(cli.platform, "machine", return_value="aarch64"), patch.object(
+            cli.subprocess, "run", return_value=failed_probe
+        ), patch.object(cli, "run") as run_mock:
+            self.assertTrue(cli.ensure_arm64_torchaudio())
+        run_mock.assert_called_once_with(
+            [cli.sys.executable, "-m", "pip", "install", "--no-cache-dir", "torchaudio"]
+        )
 
 
 if __name__ == "__main__":
