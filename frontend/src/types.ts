@@ -63,6 +63,7 @@ export interface Shot {
   steps: number;
   sampler: string;
   scheduler: string;
+  generation_mode?: 'draft' | 'production' | 'quality' | null;
   model_name: string;
   use_sparse_attention: boolean;
   use_latent_upscale?: boolean;
@@ -183,6 +184,7 @@ export interface SystemStatus {
   comfy_urls?: string[];
   queue_depth: number;
   active_render: { project_id: string; shot_id: string; take_id: string; state: string };
+  gb10_modes?: boolean;
   available_unets: string[];
   available_loras: string[];
   lora_catalog: LoraCatalogEntry[];

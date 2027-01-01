@@ -29,6 +29,7 @@ from fastapi.staticfiles import StaticFiles
 from PIL import Image
 
 from color_matcher import run_color_match_pipeline
+import generation_modes as modes
 from comfy_runner import (
     COMFY_DIR,
     COMFY_OUTPUT_DIR,
@@ -659,6 +660,12 @@ async def _render_single_shot(
         })
         t0 = time.monotonic()
         try:
+            if shot.generation_mode:
+                if not modes.enabled():
+                    raise RuntimeError("This shot requires the GB10 generation profile.")
+                modes.configure(shot, shot.generation_mode)
+                # A pre-upgrade manager runs its old update code until the next invocation.
+                await asyncio.to_thread(modes.provision, COMFY_DIR / "models")
             graph = build_h3_workflow_graph(
                 prompt_text=prompt_text,
                 seed=take.seed,
@@ -670,10 +677,10 @@ async def _render_single_shot(
                 scheduler=shot.scheduler,
                 model_name=shot.model_name,
                 use_sparse_attention=shot.use_sparse_attention,
-                loras=[
+                loras=modes.with_acceleration(shot.generation_mode, [
                     {**l.model_dump(), "name": _normalize_lora_name(l.name)}
                     for l in shot.loras
-                ],
+                ]),
                 picture_rel_paths=pic_rels,
                 audio_rel_paths=aud_rels,
                 video_rel_paths=vid_rels,
@@ -1099,7 +1106,7 @@ async def system_status():
     if comfy_loras_root.is_dir():
         for p in comfy_loras_root.rglob("*.safetensors"):
             rel = p.relative_to(comfy_loras_root).as_posix()
-            if rel.startswith("h3_studio/"):
+            if rel.startswith(("h3_studio/", modes.SYSTEM_DIR + "/")):
                 continue
             if _is_valid_safetensors(p):
                 available_set.add(rel)
@@ -1120,6 +1127,7 @@ async def system_status():
         "comfy_urls": COMFY_URLS,
         "queue_depth": render_queue.qsize(),
         "active_render": active_render_info,
+        "gb10_modes": modes.enabled(),
         "available_unets": available_unets,
         "available_loras": available_loras,
         "lora_catalog": [
@@ -1672,7 +1680,7 @@ def auto_slice_album(project_id: str, req: AutoSliceRequest):
             duration_sec=round(dur, 2),
             mode="cut",
         )
-        proj.shots.append(shot)
+        proj.shots.append(modes.configure(shot, "production" if modes.enabled() else None))
         cursor += dur
         idx += 1
         created += 1
@@ -1736,7 +1744,7 @@ def create_shot(project_id: str, req: CreateShotRequest):
         audio_asset_ids=inherited_auds,
         video_asset_ids=inherited_vids,
     )
-    proj.shots.append(shot)
+    proj.shots.append(modes.configure(shot, "production" if modes.enabled() else None))
     return save_project(proj)
 
 
@@ -1745,6 +1753,10 @@ def update_shot(project_id: str, shot_id: str, updated: Shot):
     proj = load_project(project_id)
     for i, s in enumerate(proj.shots):
         if s.id == shot_id:
+            if updated.generation_mode:
+                if not modes.enabled() and updated.generation_mode != s.generation_mode:
+                    raise HTTPException(400, "GB10 generation modes are unavailable on this host.")
+                modes.configure(updated, updated.generation_mode)
             updated.id = shot_id
             # Never let a prompt/settings edit overwrite server-side render history
             updated.takes = s.takes
@@ -2224,6 +2236,9 @@ async def queue_shot_render(project_id: str, shot_id: str, req: RenderShotReques
 
 @app.post("/api/projects/{project_id}/yolo-run", response_model=Project)
 async def queue_yolo_run(project_id: str, req: YoloRunRequest):
+    if req.generation_mode and not modes.enabled():
+        raise HTTPException(400, "GB10 generation modes are unavailable on this host.")
+    generation_mode = (req.generation_mode or "production") if modes.enabled() else None
     if not req.shots:
         raise HTTPException(status_code=400, detail="Add at least one shot for YOLO mode.")
     proj = load_project(project_id)
@@ -2289,7 +2304,7 @@ async def queue_yolo_run(project_id: str, req: YoloRunRequest):
             ],
             status="rendering",
         )
-        proj.shots.append(shot)
+        proj.shots.append(modes.configure(shot, generation_mode))
         created_ids.append(sid)
         cursor = round(cursor + dur, 2)
 

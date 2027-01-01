@@ -42,6 +42,28 @@ Facade Studios auto-detects CPU architecture (`arm64` / `x86_64`), host driver C
 | **NVIDIA GB10** | `arm64` | Single GPU | ~10 min | Unified memory, `nvfp4_awq` text encoder + `--highvram` |
 | **2× NVIDIA RTX PRO 6000** | `x86_64` | Dual GPU | ~2.5 min | Auto-spawns 2 ComfyUI workers (`:8188`, `:8189`) |
 
+## GB10 generation modes
+
+On ARM64 hosts reporting GB10 or DGX Spark through nvidia-smi, new shots and YOLO batches default to Production. Choose a mode in the shot editor or batch controls. Choosing a mode on an older shot replaces its saved checkpoint and sampling settings. Other shots keep their original settings. The x64 defaults are unchanged.
+
+| Mode | Steps | Sampler | Acceleration |
+| --- | ---: | --- | --- |
+| Draft | 4 | Euler | Pruned Ref2VA Turbo Fusion 4-step |
+| Production | 8 | Euler | Pruned Ref2VA Turbo Fusion 8-step |
+| Quality | 20 | res_multistep | None |
+
+All modes use the same [non-Turbo Singularity V3 × 10ErosMax Ref2VA BF16 checkpoint](https://huggingface.co/OliviaRossi/Minimax-H3-SingularityV3-x-10ErosMax-Ref2VA), simple scheduling and video/audio shifts of 12/3. Quality uses the [ComfyUI Ref2VA template](https://github.com/Comfy-Org/workflow_templates/blob/main/templates/video_minimax_h3_r2v.json) as a starting point. Draft and Production apply one [LightX2V pruned adapter](https://huggingface.co/lightx2v/Minimax-H3-Turbo-Fusion/tree/main/pruned) at strength 1 before user LoRAs. Keep speed LoRAs out of the user stack.
+
+Allow about 47.3 GiB of additional disk space for the three files. The installer and container startup retain Sulphur3 for old shots. The updated manager provisions the files on update. When updating from an older manager, the first mode render may download them. To prefetch after a source update, use the backend Python environment from the repository root.
+
+```bash
+python3 backend/generation_modes.py "${H3_COMFY_DIR:-/workspace/ComfyUI}/models"
+```
+
+Set H3_GB10_MODES=1 to force detection or 0 to disable it in both setup and the Studio service. FACADE_SKIP_MODEL_DOWNLOAD=1 skips automatic provisioning of these files. A saved V3 shot requires the profile to be enabled on the render host.
+
+For hardware validation, repeat the same seeded shot in Production, Draft, Quality and Production again. Check ComfyUI logs for unmatched LoRA keys, base model reloads and offloading. Monitor disk reads and peak unified memory during transitions and decoding. The graph reuses the same base loader and keeps high VRAM mode enabled by default. Actual residency and the 110 GiB peak target require verification on the GB10.
+
 ## Features
 
 - **Shot Studio (Normal & YOLO modes):** Configure takes per shot, approve and continue seamlessly with overlapping frames, append new takes without overwriting prior ones, or queue an entire prompt list unattended.

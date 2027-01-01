@@ -320,6 +320,7 @@ export const api = {
       }>;
       megapixels: number;
       aspect_ratio: string;
+      generation_mode?: 'draft' | 'production' | 'quality';
       steps: number;
       overlap_frames: number;
       use_album_slice: boolean;

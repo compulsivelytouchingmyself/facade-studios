@@ -41,6 +41,7 @@ done
 if [[ "${FACADE_SKIP_MODEL_DOWNLOAD:-0}" != "1" ]]; then
   echo "[facade] Hydrating model volume ($(uname -m)). Existing files are reused."
   python /opt/facade-studios/container/hydrate_models.py
+  python /opt/facade-studios/backend/generation_modes.py "$MODEL_ROOT"
 fi
 
 if [[ ! -L "$COMFY_DIR/models" ]] || [[ "$(readlink -f "$COMFY_DIR/models")" != "$(readlink -f "$MODEL_ROOT")" ]]; then

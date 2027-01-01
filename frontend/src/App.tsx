@@ -151,6 +151,30 @@ function refinedPromptForShot(shot: Shot): string {
   return sections.map(([name, value]) => `${name}:\n${value || 'N/A'}`).join('\n\n');
 }
 
+type GenerationMode = NonNullable<Shot['generation_mode']>;
+
+function GenerationSelect({ value, onChange }: {
+  value?: GenerationMode | null;
+  onChange: (mode: GenerationMode) => void;
+}) {
+  return (
+    <label className="block space-y-1 text-xs">
+      <span className="text-zinc-400">Generation · V3 BF16</span>
+      <select className="w-full bg-zinc-950 border border-zinc-800 rounded px-2 py-1"
+        value={value ?? ''} onChange={e => onChange(e.target.value as GenerationMode)}>
+        {!value && <option disabled value="">Saved settings</option>}
+        <option value="draft">Draft · 4 steps</option>
+        <option value="production">Production · 8 steps</option>
+        <option value="quality">Quality · 20 steps</option>
+      </select>
+      <span className="block text-zinc-500">
+        {!value ? 'Choosing a mode replaces the saved checkpoint and sampling settings.'
+          : value === 'quality' ? 'Base model without acceleration' : 'Turbo Fusion · Euler'}
+      </span>
+    </label>
+  );
+}
+
 export default function App() {
   const [workspaceTab, setWorkspaceTab] = useState<'shots' | 'tracks' | 'outputs' | 'color' | 'settings'>('shots');
   const [status, setStatus] = useState<SystemStatus | null>(null);
@@ -202,6 +226,7 @@ export default function App() {
   ]);
   const [yoloMp, setYoloMp] = useState(0.6);
   const [yoloAspect, setYoloAspect] = useState('16:9 (Widescreen)');
+  const [yoloMode, setYoloMode] = useState<GenerationMode>("production");
   const [yoloSteps, setYoloSteps] = useState(8);
   const [yoloOverlap, setYoloOverlap] = useState(39);
   const [yoloAlbumSlice, setYoloAlbumSlice] = useState(true);
@@ -1124,6 +1149,7 @@ export default function App() {
         }),
         megapixels: yoloMp,
         aspect_ratio: yoloAspect,
+        generation_mode: status?.gb10_modes ? yoloMode : undefined,
         steps: yoloSteps,
         overlap_frames: yoloOverlap,
         use_album_slice: yoloAlbumSlice,
@@ -1584,10 +1610,14 @@ export default function App() {
                         <option value={56}>56 frames</option>
                       </select>
                     </label>
-                    <label className="space-y-1">
-                      <span className="text-zinc-400">Steps</span>
-                      <input type="number" min={4} max={20} className="w-full bg-zinc-950 border border-zinc-800 rounded px-2 py-1" value={yoloSteps} onChange={(e) => setYoloSteps(Number(e.target.value))} />
-                    </label>
+                    {status?.gb10_modes ? (
+                      <GenerationSelect value={yoloMode} onChange={setYoloMode} />
+                    ) : (
+                      <label className="space-y-1">
+                        <span className="text-zinc-400">Steps</span>
+                        <input type="number" min={4} max={20} className="w-full bg-zinc-950 border border-zinc-800 rounded px-2 py-1" value={yoloSteps} onChange={(e) => setYoloSteps(Number(e.target.value))} />
+                      </label>
+                    )}
                   </div>
                   <div className="flex items-center gap-4 text-xs text-zinc-300">
                     <label className="flex items-center gap-1.5">
@@ -1773,6 +1803,11 @@ export default function App() {
                       <Play className="w-3.5 h-3.5" /> {activeShot.takes.length > 0 ? `Render +${project.takes_per_render} More ${project.takes_per_render === 1 ? 'Take' : 'Takes'}` : `Render ${project.takes_per_render} ${project.takes_per_render === 1 ? 'Take' : 'Takes'}`}
                     </button>
                   </div>
+
+                  {status?.gb10_modes && (
+                    <GenerationSelect value={activeShot.generation_mode}
+                      onChange={generation_mode => updateActiveShot({ generation_mode })} />
+                  )}
 
                   <div className="grid grid-cols-4 gap-2 text-xs">
                     <label className="space-y-1">
