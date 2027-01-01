@@ -1,3 +1,4 @@
+import { CastBar, CastEditor, picturePlan } from './Cast';
 import React, { useEffect, useRef, useState } from 'react';
 import {
   CheckCircle2,
@@ -260,6 +261,7 @@ export default function App() {
   const autoSaveTimerRef = useRef<number | null>(null);
 
   const activeShot = project?.shots.find((s) => s.id === activeShotId) || project?.shots[0] || null;
+  const activePictures = project && activeShot ? picturePlan(project, ideaInput, activeShot.picture_asset_ids) : null;
   const loraCommonNameForFile = (filename: string) =>
     status?.lora_catalog?.find((entry) => entry.filename === filename)?.common_name || filename;
 
@@ -603,9 +605,16 @@ export default function App() {
         audio_roles: audRoles,
         lora_names: activeShot.loras.filter((lora) => lora.enabled).map((lora) => lora.name),
       });
+      const current = projectRef.current?.shots.find(s => s.id === activeShot.id);
+      if (!current || current.user_prompt !== activeShot.user_prompt ||
+          current.picture_asset_ids.join() !== activeShot.picture_asset_ids.join()) {
+        setErrorMsg('Shot changed during rewriting. Run H3 Prompt AI again.');
+        return;
+      }
       const updated = {
-        ...activeShot,
+        ...current,
         user_prompt: promptIdea,
+        reference_key: res.reference_key,
         sections: res.sections,
         raw_prompt: res.compiled_prompt,
         prompt_rewrite_source: res.source === 'structured_template' ? 'structured_template' as const : 'llm' as const,
@@ -620,9 +629,11 @@ export default function App() {
 
   const handleRenderTakes = async () => {
     if (!project || !activeShot) return;
-    await saveActiveShot();
-    const p = await api.renderShot(project.id, activeShot.id, project.takes_per_render);
-    setProject(p);
+    try {
+      await saveActiveShot();
+      const p = await api.renderShot(project.id, activeShot.id, project.takes_per_render);
+      setProject(p);
+    } catch (e: any) { setErrorMsg(e.message); }
   };
 
   const handleRetryShot = async (shotId: string, numTakes: number) => {
@@ -720,6 +731,7 @@ export default function App() {
   const toggleAssetOnShot = async (kind: 'picture' | 'audio' | 'video', assetId: string) => {
     if (!project) return;
     try {
+      await flushPendingShotSave();
       const persisted = await api.toggleReference(project.id, kind, assetId, activeShot?.id);
       setProject(persisted);
     } catch (error: any) {
@@ -1132,6 +1144,10 @@ export default function App() {
     if (valid.length === 0) {
       setErrorMsg('Enter a prompt for at least one YOLO shot before hitting Go.');
       return;
+    }
+    for (const shot of valid) {
+      const plan = picturePlan(project, shot.idea.split('/////')[0], shot.picture_asset_ids);
+      if (plan.error) { setErrorMsg(plan.error); return; }
     }
     setRunningYolo(true);
     try {
@@ -1692,7 +1708,9 @@ export default function App() {
                         )}
                       </div>
 
-                      <textarea
+                      <CastBar project={project} url={assetMediaUrl} manual={ys.picture_asset_ids}
+                        text={ys.idea} target={'idea-' + ys.id} change={idea => updateYoloShot(ys.id, { idea })} />
+                      <textarea id={'idea-' + ys.id}
                         rows={4}
                         className="w-full resize-y bg-zinc-950 border border-zinc-800 rounded p-2 text-xs leading-5"
                         placeholder={`Shot ${idx + 1} prompt idea/////LoraA,LoraB`}
@@ -1749,6 +1767,7 @@ export default function App() {
                               <button
                                 key={asset.id}
                                 type="button"
+                                disabled={!selected && picturePlan(project, ys.idea, [...ys.picture_asset_ids, asset.id]).ids.length > 9}
                                 onClick={() => toggleYoloCharacter(ys.id, asset.id)}
                                 className={`px-1.5 py-0.5 rounded text-[10px] border ${
                                   selected
@@ -1756,7 +1775,7 @@ export default function App() {
                                     : 'bg-zinc-900 border-zinc-700 text-zinc-400 hover:border-zinc-500'
                                 }`}
                               >
-                                {asset.role || asset.name}
+                                {asset.role === '__facade_cast__' ? asset.name : asset.role || asset.name}
                               </button>
                             );
                           })}
@@ -1801,7 +1820,7 @@ export default function App() {
                       </select>
                     </label>
                     <button
-                      onClick={handleRenderTakes}
+                      disabled={!!activePictures?.error || rewriting} onClick={handleRenderTakes}
                       className="px-3.5 py-1.5 rounded bg-sky-600 hover:bg-sky-500 text-xs font-semibold flex items-center gap-1.5"
                     >
                       <Play className="w-3.5 h-3.5" /> {activeShot.takes.length > 0 ? `Render +${project.takes_per_render} More ${project.takes_per_render === 1 ? 'Take' : 'Takes'}` : `Render ${project.takes_per_render} ${project.takes_per_render === 1 ? 'Take' : 'Takes'}`}
@@ -1992,10 +2011,15 @@ export default function App() {
                     </label>
                   </div>
 
+                  <CastBar project={project} url={assetMediaUrl} manual={activeShot.picture_asset_ids}
+                    text={ideaInput} target="shot-idea" change={value => {
+                      setIdeaInput(value);
+                      updateActiveShot({ user_prompt: value });
+                    }} />
                   <div className="flex items-stretch gap-2">
                     <label className="flex flex-1 flex-col gap-1 text-xs">
                       <span className="text-zinc-400">Scene description</span>
-                    <textarea
+                    <textarea id="shot-idea"
                       rows={7}
                       className="flex-1 resize-y bg-zinc-950 border border-zinc-800 rounded px-3 py-2 text-sm leading-6"
                       placeholder="Describe your shot idea in plain words (e.g. 'Protagonist walks into neon diner, camera orbits…')"
@@ -2017,7 +2041,7 @@ export default function App() {
                       </button>
                       <button
                         onClick={handleRewritePrompt}
-                        disabled={rewriting || expandingCreative}
+                        disabled={rewriting || expandingCreative || !!activePictures?.error}
                         className="px-3 py-1.5 rounded bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 text-xs font-medium flex items-center justify-center gap-1.5"
                         title="Formats the shot prompt into H3's structured Ref2VA sections"
                       >
@@ -2209,15 +2233,17 @@ export default function App() {
               </div>
               <div className="flex items-center justify-between text-[11px] text-zinc-500">
                 <span>Images</span>
-                <span>{activeShot?.picture_asset_ids.length || 0} selected for this shot</span>
+                <span>{activePictures?.ids.length || 0} selected for this shot</span>
               </div>
               <div className="grid grid-cols-2 gap-2 max-h-80 overflow-y-auto pr-1">
                 {project.assets.filter((asset) => asset.kind === 'picture').map((asset) => {
-                  const selectedIndex = activeShot?.picture_asset_ids.indexOf(asset.id) ?? -1;
+                  const selectedIndex = activePictures?.ids.indexOf(asset.id) ?? -1;
                   const attached = selectedIndex >= 0;
                   return (
                     <button
                       key={asset.id}
+                      disabled={attached ? !activeShot?.picture_asset_ids.includes(asset.id) : (activePictures?.ids.length ?? 0) >= 9}
+                      title={attached && !activeShot?.picture_asset_ids.includes(asset.id) ? 'Remove the tag in the shot description to release this picture' : asset.name}
                       onClick={() => toggleAssetOnShot('picture', asset.id)}
                       className={`group overflow-hidden rounded-lg border text-left ${
                         attached
@@ -2228,7 +2254,7 @@ export default function App() {
                       <div className="relative aspect-square bg-zinc-950">
                         <img
                           src={assetMediaUrl(asset.filename)}
-                          alt={asset.role || asset.name}
+                          alt={asset.role === '__facade_cast__' ? asset.name : asset.role || asset.name}
                           loading="lazy"
                           className="h-full w-full object-cover"
                         />
@@ -2239,7 +2265,7 @@ export default function App() {
                         </span>
                       </div>
                       <div className="truncate px-2 py-1.5 text-[11px] font-medium">
-                        {asset.role || asset.name}
+                        {asset.role === '__facade_cast__' ? asset.name : asset.role || asset.name}
                       </div>
                     </button>
                   );
@@ -2277,7 +2303,7 @@ export default function App() {
                           onClick={() => toggleAssetOnShot('video', asset.id)}
                           className="w-full px-2 py-1.5 flex items-center justify-between text-xs"
                         >
-                          <span className="truncate font-medium">{asset.role || asset.name}</span>
+                          <span className="truncate font-medium">{asset.role === '__facade_cast__' ? asset.name : asset.role || asset.name}</span>
                           <span className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${
                             attached ? 'bg-amber-500 text-zinc-950' : 'bg-zinc-800 text-zinc-300'
                           }`}>
@@ -2297,7 +2323,7 @@ export default function App() {
                           attached ? 'bg-sky-950/60 border-sky-500/60' : 'bg-zinc-900 border-zinc-800'
                         }`}
                       >
-                        <span className="truncate">{asset.role || asset.name}</span>
+                        <span className="truncate">{asset.role === '__facade_cast__' ? asset.name : asset.role || asset.name}</span>
                         <span className="text-[10px] uppercase text-zinc-400">
                           {attached ? 'Attached' : asset.kind}
                         </span>
@@ -3061,6 +3087,8 @@ export default function App() {
                   </div>
                   <button onClick={handleSaveHfSettings} className="w-full py-2 rounded bg-violet-600 hover:bg-violet-500 text-sm font-medium">Save Project Direction</button>
                 </section>
+                {project && <CastEditor key={project.id} project={project} url={assetMediaUrl}
+                  saved={p => setProject(prev => prev?.id === p.id ? {...prev, assets:p.assets, cast:p.cast} : prev)} />}
 
                 <section className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-4 space-y-3">
                   <div className="flex items-center justify-between gap-2">

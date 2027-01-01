@@ -30,6 +30,7 @@ from PIL import Image
 
 from color_matcher import run_color_match_pipeline
 import generation_modes as modes
+import cast_refs
 from comfy_runner import (
     COMFY_DIR,
     COMFY_OUTPUT_DIR,
@@ -127,15 +128,6 @@ hf_sync_lock = threading.Lock()
 
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
-
-
-def _with_project_prompt(proj: Project, handwritten_prompt: str) -> str:
-    """Place persistent project direction before the individual shot request."""
-    project_prompt = proj.project_prompt.strip()
-    shot_prompt = handwritten_prompt.strip()
-    if not project_prompt:
-        return shot_prompt
-    return f"PROJECT-WIDE DIRECTION:\n{project_prompt}\n\nSHOT REQUEST:\n{shot_prompt}"
 
 
 def _normalize_lora_name(name: str) -> str:
@@ -493,11 +485,10 @@ async def _render_single_shot(
     prompt_text = shot.raw_prompt.strip() or compile_sections_to_prompt(shot.sections)
 
     asset_map = {a.id: a for a in proj.assets}
-    pic_rels: list[str] = []
-    for aid in shot.picture_asset_ids:
-        asset = asset_map.get(aid)
-        if asset and Path(asset.path).is_file():
-            pic_rels.append(stage_file_to_comfy_input(asset.path, f"{project_id}/refs"))
+    binding = cast_refs.resolve(proj, shot.user_prompt or shot.yolo_original_prompt, shot.picture_asset_ids)
+    if binding.key != shot.reference_key:
+        raise HTTPException(422, "References changed. Run Upscale with H3 Prompt AI again.")
+    pic_rels = [stage_file_to_comfy_input(path, f"{project_id}/refs") for path in binding.paths]
 
     prefixstream_ready = False
     try:
@@ -794,20 +785,13 @@ async def _run_yolo_batch(
 
         # Auto-enhance the user's plain idea using the prompt rewriter
         idea = (
-            shot.yolo_original_prompt
+            shot.user_prompt or shot.yolo_original_prompt
             or shot.raw_prompt
             or shot.sections.detailed_description
             or shot.title
         ).strip()
         asset_map = {a.id: a for a in proj.assets}
-        pic_roles: list[str] = []
-        pic_paths: list[str] = []
-        for aid in shot.picture_asset_ids:
-            asset = asset_map.get(aid)
-            if asset:
-                pic_roles.append(asset.role or asset.name)
-                if Path(asset.path).is_file():
-                    pic_paths.append(asset.path)
+        binding = cast_refs.resolve(proj, idea, shot.picture_asset_ids)
         aud_roles: list[str] = []
         if shot.use_album_slice and proj.album_filename:
             aud_roles.append(f"Album slice ({shot.start_sec:.1f}s-{shot.start_sec + shot.duration_sec:.1f}s)")
@@ -819,7 +803,7 @@ async def _run_yolo_batch(
         already_enhanced = shot.yolo_prompt_enhanced or bool(
             shot.sections.subject_definitions.strip() and shot.sections.detailed_description.strip()
         )
-        if not already_enhanced:
+        if not already_enhanced or binding.key != shot.reference_key:
             active_render_info.update({
                 "project_id": project_id,
                 "shot_id": sid,
@@ -829,23 +813,26 @@ async def _run_yolo_batch(
             try:
                 await _ensure_prompt_rewriter_ready()
                 sections, compiled, source = await rewrite_prompt(
-                    idea=_with_project_prompt(proj, idea),
+                    idea=binding.idea,
                     dialogue=shot.dialogue,
                     task="ref2av",
                     duration_sec=shot.duration_sec,
                     aspect_ratio=shot.aspect_ratio,
                     mode=shot.mode,
                     overlap_frames=shot.overlap_frames,
-                    picture_roles=pic_roles,
-                    picture_paths=pic_paths,
+                    picture_roles=binding.roles,
+                    picture_paths=binding.paths,
                     audio_roles=aud_roles,
                     llm_base_url="comfy://native" if PROMPT_REWRITER_BACKEND == "comfy" else None,
                 )
                 shot.sections = sections
-                shot.raw_prompt = compiled
+                shot.raw_prompt = binding.finalize(sections, compiled)
+                shot.reference_key = binding.key
                 shot.yolo_prompt_enhanced = True
                 shot.prompt_rewrite_source = source
             except Exception:
+                if binding.key or shot.reference_key:
+                    raise
                 logger.exception("YOLO prompt rewrite failed for project %s shot %s", project_id, sid)
         save_project(proj)
 
@@ -957,8 +944,20 @@ async def _render_worker(comfy_url: str) -> None:
                     p_latest = load_project(sync_project_id)
                     p_latest.last_hf_sync_status = f"Sync error: {sync_exc}"
                     save_project(p_latest)
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.exception("Render job failed")
+            try:
+                failed = load_project(job["project_id"])
+                for item in failed.shots:
+                    if item.id in job.get("shot_ids", [job.get("shot_id")]):
+                        for take in item.takes:
+                            if take.status in {"queued", "running"} and job.get("take_id", take.id) == take.id:
+                                take.status = "failed"
+                                take.error = str(exc)
+                                item.status = "failed"
+                save_project(failed)
+            except Exception:
+                logger.exception("Could not record failed render")
         finally:
             active_workers.pop(comfy_url, None)
             _refresh_active_render_info()
@@ -1277,6 +1276,17 @@ def create_project(req: CreateProjectRequest):
             locked_seed=root.locked_seed,
             takes_per_render=root.takes_per_render,
         )
+        # Scene assets need local paths so previews and portable backups work.
+        members = {aid for entry in root.cast for aid in entry.pictures}
+        if members:
+            directory = _project_dir(pid) / "assets"
+            directory.mkdir(parents=True, exist_ok=True)
+            for asset in root.assets:
+                if asset.id in members:
+                    target = directory / Path(asset.filename).name
+                    shutil.copy2(asset.path, target)
+                    proj.assets.append(asset.model_copy(update={"path": str(target)}))
+            proj.cast = root.cast
         return save_project(proj)
 
     pid = _slugify_project_id(display_name)
@@ -1298,6 +1308,9 @@ def update_project_settings(project_id: str, req: UpdateProjectSettingsRequest):
         proj.hf_sync_enabled = req.hf_sync_enabled
     if req.takes_per_render is not None:
         proj.takes_per_render = req.takes_per_render
+    if req.cast is not None:
+        cast_refs.validate(proj, req.cast)
+        proj.cast = req.cast
     if req.project_prompt is not None:
         proj.project_prompt = req.project_prompt.strip()
     if req.reference_scope is not None:
@@ -1427,7 +1440,7 @@ def _finalize_asset_upload(project_id: str, kind: str, role: str, dst: Path, ori
         duration_sec=dur,
     ))
     # When reference_scope is "project", auto-attach every new reference to all existing shots.
-    if proj.reference_scope == "project":
+    if proj.reference_scope == "project" and role != cast_refs.LIBRARY_ROLE:
         field = {"picture": "picture_asset_ids", "audio": "audio_asset_ids", "video": "video_asset_ids"}[kind]
         for s in proj.shots:
             lst = getattr(s, field)
@@ -1723,7 +1736,9 @@ def create_shot(project_id: str, req: CreateShotRequest):
         start = 0.0
 
     if proj.reference_scope == "project":
-        inherited_pics = [a.id for a in proj.assets if a.kind == "picture"]
+        registered = {aid for entry in proj.cast for aid in entry.pictures}
+        inherited_pics = [a.id for a in proj.assets if a.kind == "picture"
+                          and a.role != cast_refs.LIBRARY_ROLE and a.id not in registered]
         inherited_auds = [a.id for a in proj.assets if a.kind == "audio"]
         inherited_vids = [a.id for a in proj.assets if a.kind == "video"]
     else:
@@ -2125,12 +2140,11 @@ async def api_creative_expand_prompt(req: CreativeExpandRequest):
 async def api_rewrite_prompt(req: RewritePromptRequest):
     picture_paths: list[str] = []
     project = load_project(req.project_id) if req.project_id else None
-    if project and req.picture_asset_ids:
-        assets = {asset.id: asset for asset in project.assets if asset.kind == "picture"}
-        for asset_id in req.picture_asset_ids:
-            asset = assets.get(asset_id)
-            if asset and Path(asset.path).is_file():
-                picture_paths.append(asset.path)
+    binding = cast_refs.resolve(project, req.idea, req.picture_asset_ids) if project else None
+    if len(req.picture_roles) > 9 or (not project and (cast_refs.TAG.search(req.idea) or len(req.picture_asset_ids) > 9)):
+        raise HTTPException(422, "Named references require a project and at most nine pictures.")
+    if binding:
+        picture_paths = binding.paths
     try:
         await _ensure_prompt_rewriter_ready()
     except Exception as exc:
@@ -2138,17 +2152,14 @@ async def api_rewrite_prompt(req: RewritePromptRequest):
         # exposes the failed Prompt AI service and its Start button for repair.
         logger.warning("Prompt AI could not be auto-started; using structured fallback: %s", exc)
     sections, compiled, source = await rewrite_prompt(
-        idea=(
-            _with_project_prompt(project, req.idea)
-            if project else req.idea
-        ),
+        idea=binding.idea if binding else req.idea,
         dialogue=req.dialogue,
-        task=req.task,
+        task="ref2av" if binding and binding.key else req.task,
         duration_sec=req.duration_sec,
         aspect_ratio=req.aspect_ratio,
         mode=req.mode,
         overlap_frames=req.overlap_frames,
-        picture_roles=req.picture_roles,
+        picture_roles=binding.roles if binding and binding.paths else req.picture_roles,
         picture_paths=picture_paths,
         audio_roles=req.audio_roles,
         llm_base_url=(
@@ -2158,7 +2169,10 @@ async def api_rewrite_prompt(req: RewritePromptRequest):
         llm_model=req.llm_model,
         llm_api_key=req.llm_api_key,
     )
-    return {"sections": sections, "compiled_prompt": compiled, "source": source}
+    if binding:
+        compiled = binding.finalize(sections, compiled)
+    return {"sections": sections, "compiled_prompt": compiled, "source": source,
+            "reference_key": binding.key if binding else ""}
 
 
 @app.post("/api/projects/{project_id}/shots/{shot_id}/render", response_model=Project)
@@ -2168,6 +2182,9 @@ async def queue_shot_render(project_id: str, shot_id: str, req: RenderShotReques
     if not shot:
         raise HTTPException(status_code=404, detail="Shot not found")
 
+    binding = cast_refs.resolve(proj, shot.user_prompt or shot.yolo_original_prompt, shot.picture_asset_ids)
+    if not shot.yolo_batch_id and binding.key != shot.reference_key:
+        raise HTTPException(422, "Run Upscale with H3 Prompt AI to apply your reference changes before rendering.")
     seed_is_locked = req.base_seed is None and proj.locked_seed is not None
     base_seed = (
         req.base_seed
@@ -2254,6 +2271,7 @@ async def queue_yolo_run(project_id: str, req: YoloRunRequest):
         sid = f"shot-{uuid.uuid4().hex[:8]}"
         dur = min(15.0, max(2.0, float(item.duration_sec)))
         idea, inline_common_names = split_yolo_lora_directives(item.idea)
+        cast_refs.resolve(proj, idea, item.picture_asset_ids)
         selected_loras: list[str] = []
         seen_loras: set[str] = set()
         catalog = _catalog_entries()

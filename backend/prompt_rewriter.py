@@ -488,7 +488,7 @@ async def rewrite_prompt(
                         user_content.append({"type": "text", "text": f"<Picture {idx}>:"})
                         user_content.append({"type": "image_url", "image_url": {"url": _image_data_url(path)}})
                     except Exception as exc:
-                        logger.warning("Could not attach picture %s to prompt rewrite: %s", path, exc)
+                        raise ValueError(f"Could not attach <Picture {idx}> to prompt rewrite") from exc
                 async with httpx.AsyncClient(timeout=180.0) as client:
                     resp = await client.post(
                         f"{base_url.rstrip('/')}/chat/completions",
@@ -571,7 +571,7 @@ Rules:
 
 
 # Preserve repeated mentions and their order. Ignore email addresses.
-_CREATIVE_TAG = re.compile(r"(?<![\w@])@[\w]+(?:-[\w]+)*")
+REFERENCE_TAG = re.compile(r"(?<![\w@])@[\w]+(?:-[\w]+)*")
 _H3_LABEL = re.compile(r"<(?:Picture|Subject|Audio|Video)\s+\d+>", re.I)
 
 
@@ -580,7 +580,7 @@ class CreativeEditError(ValueError):
 
 
 def validate_creative_edit(idea: str, text: str) -> None:
-    for pattern in (_CREATIVE_TAG, _H3_LABEL):
+    for pattern in (REFERENCE_TAG, _H3_LABEL):
         if pattern.findall(idea) != pattern.findall(text):
             raise CreativeEditError("Reference tags changed. Your original shot has been kept.")
 
@@ -623,7 +623,7 @@ async def creative_expand_prompt(
         context_lines.append(f"Active style/LoRA cues: {', '.join(lora_names)}")
     if dialogue_lines(dialogue):
         context_lines.append("Separate literal dialogue exists and must not be repeated in the scene-description response.")
-    tags = _CREATIVE_TAG.findall(idea)
+    tags = REFERENCE_TAG.findall(idea)
     if tags:
         context_lines.append("Exact tag sequence required in this shot: " + " ".join(tags))
     context_lines.append(f"Shot idea to expand: {idea.strip()}")
