@@ -736,7 +736,9 @@ def build_h3_workflow_graph(
         "audio_vae": [avae_node, 0],
     }
 
-    for idx, pic_rel in enumerate(picture_rel_paths[:9]):
+    if len(picture_rel_paths) > 9:
+        raise ValueError("H3 supports at most nine picture references per shot.")
+    for idx, pic_rel in enumerate(picture_rel_paths):
         img_node = add("LoadImage", {"image": pic_rel})
         ref_inputs[f"ref_images.ref_image_{idx}"] = [img_node, 0]
 

@@ -76,6 +76,7 @@ export interface Shot {
   use_album_slice: boolean;
   sections: ShotSections;
   user_prompt: string;
+  reference_key?: string;
   dialogue?: string;
   raw_prompt: string;
   yolo_batch_id?: string;
@@ -89,6 +90,7 @@ export interface Shot {
 }
 
 export interface Project {
+  cast: CastEntry[];
   id: string;
   name: string;
   parent_project_id?: string | null;
@@ -191,4 +193,11 @@ export interface SystemStatus {
   lora_catalog_path: string;
   assembly?: Record<string, AssemblyProgress>;
   data_root: string;
+}
+
+export interface CastEntry {
+  name: string;
+  tag: string;
+  description: string;
+  pictures: string[];
 }

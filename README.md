@@ -134,3 +134,11 @@ bash deploy/remote_setup_gb10.sh
 ## Agent Workstation
 
 Facade includes a narrow SSH-tunneled CLI workstation under [`agent/`](agent/) for persistent automation agents. Every call routes through the configured SSH tunnel to Facade's loopback API on port `7860`.
+
+## Cast and named picture references
+
+In Settings, open **Cast & references** and choose **Add character or reference**. Give the entry a display name, a unique tag such as Amber, and appearance or retention instructions. Select or upload pictures in the order you want H3 to see them. Use letters A–Z, digits, underscores and internal hyphens in tags. Save the reference. New scenes copy the parent project's cast at creation.
+
+In Shot Studio or YOLO, click a name to insert its tag at the cursor, or type it directly. For example, `@Amber walks past @Studio and looks back at @Lee`. The first mention determines order. A three-picture character uses three of nine picture slots, even if mentioned repeatedly. Manual pictures follow named pictures and count once. Remove the last mention to release automatically selected pictures. Previously selected manual pictures remain attached until deselected. Uploading from the cast editor avoids automatic attachment in project-wide reference mode.
+
+Creative Expand keeps the tags. **Upscale with H3 Prompt AI** expands them into subject definitions, numbered pictures and name bindings before the H3 rewrite. Run it again after changing tags, definitions, picture assignments or project direction. YOLO performs this step automatically. Keep fixed picture numbers out of project directions when using dynamic references. The backend rejects missing or excess pictures, unknown tags and conflicting assignments instead of dropping inputs.

@@ -154,6 +154,10 @@ export const api = {
         ...(parentProjectId ? { parent_project_id: parentProjectId } : {}),
       }),
     }),
+  saveCast: (id: string, cast: Project["cast"]) =>
+    jsonFetch<Project>(`/api/projects/${id}/settings`, {
+      method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ cast }),
+    }),
   updateProjectSettings: (
     projectId: string,
     hfSyncRepo: string,
@@ -291,7 +295,7 @@ export const api = {
     audio_roles: string[];
     lora_names: string[];
   }) =>
-    jsonFetch<{ sections: ShotSections; compiled_prompt: string; source: string }>('/api/prompt/rewrite', {
+    jsonFetch<{ sections: ShotSections; reference_key: string; compiled_prompt: string; source: string }>('/api/prompt/rewrite', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),

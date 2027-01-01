@@ -281,3 +281,37 @@ def test_submit_text_and_wait_extracts_preview_any_text_and_surfaces_errors():
     with patch("comfy_runner.httpx.AsyncClient", make_client("pid-2", err_history)):
         with pytest.raises(RuntimeError, match="ComfyUI text generation error"):
             asyncio.run(comfy_runner.submit_text_and_wait({}, "4", comfy_url="http://127.0.0.1:8188"))
+
+
+@pytest.mark.parametrize("bad", [
+    "Amber waits for @Lee-2 beside @Amber.",
+    "@amber waits for @Lee-2 beside @Amber.",
+    "@Lee-2 waits for @Amber beside @Amber.",
+    "@Amber waits for @Lee-2.",
+    "@Amber waits for @Lee-2 beside @Amber and @Jane.",
+    "@Amber waits for @Lee-2 beside @Amber <Picture 3>.",
+])
+def test_creative_reference_changes_rejected(bad):
+    from prompt_rewriter import CreativeEditError, validate_creative_edit
+
+    with pytest.raises(CreativeEditError):
+        validate_creative_edit("@Amber waits for @Lee-2 beside @Amber.", bad)
+
+
+def test_creative_preserves_tags_and_limits_scope():
+    from prompt_rewriter import creative_expand_prompt
+
+    idea = "@Amber stays still. @Lee-2 looks at @Amber."
+    suggestion = idea + " Soft light falls across the floor."
+    with patch("httpx.AsyncClient.post", new_callable=AsyncMock) as post:
+        post.return_value = httpx.Response(200, request=httpx.Request("POST", "http://localhost"),
+            json={"choices": [{"message": {"content": suggestion}}]})
+        assert asyncio.run(creative_expand_prompt(idea, previous_prompt="@Jane leaves.")) == suggestion
+        body = post.call_args.kwargs["json"]
+        assert body["temperature"] == 0.35
+        assert "Never invent actions" in body["messages"][0]["content"]
+        assert "this shot: @Amber @Lee-2 @Amber" in body["messages"][1]["content"]
+        post.return_value = httpx.Response(200, request=httpx.Request("POST", "http://localhost"),
+            json={"choices": [{"message": {"content": suggestion}, "finish_reason": "length"}]})
+        with pytest.raises(ValueError, match="cut off"):
+            asyncio.run(creative_expand_prompt(idea))

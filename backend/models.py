@@ -86,6 +86,7 @@ class Shot(BaseModel):
     video_asset_ids: list[str] = Field(default_factory=list)
     use_album_slice: bool = True
     sections: ShotSections = Field(default_factory=ShotSections)
+    reference_key: str = ""
     user_prompt: str = ""
     dialogue: str = ""
     raw_prompt: str = ""
@@ -99,7 +100,15 @@ class Shot(BaseModel):
     status: Literal["draft", "rendering", "ready", "approved", "failed"] = "draft"
 
 
+class CastEntry(BaseModel):
+    name: str = Field(min_length=1, max_length=100)
+    tag: str = Field(pattern=r"^[a-zA-Z0-9_]+(-[a-zA-Z0-9_]+)*$", max_length=64)
+    description: str = Field(default="", max_length=3000)
+    pictures: list[str] = Field(min_length=1, max_length=9)
+
+
 class Project(BaseModel):
+    cast: list[CastEntry] = Field(default_factory=list)
     id: str
     name: str
     parent_project_id: Optional[str] = None
@@ -151,6 +160,7 @@ class CreateProjectRequest(BaseModel):
 
 
 class UpdateProjectSettingsRequest(BaseModel):
+    cast: Optional[list[CastEntry]] = None
     hf_sync_repo: Optional[str] = None
     hf_sync_enabled: Optional[bool] = None
     takes_per_render: Optional[int] = Field(default=None, ge=1, le=8)
