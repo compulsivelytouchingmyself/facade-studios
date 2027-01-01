@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import platform
 import shutil
 import signal
 import subprocess
@@ -236,8 +237,26 @@ def comfy_supervisor_programs() -> list[str]:
     return programs
 
 
+def ensure_arm64_torchaudio() -> bool:
+    """Install torchaudio via plain pip on ARM64/GB10 when missing; never alter x86_64 pins."""
+    if platform.machine().lower() not in {"aarch64", "arm64"}:
+        return False
+    probe = subprocess.run(
+        [sys.executable, "-c", "import torchaudio"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
+    )
+    if probe.returncode == 0:
+        return False
+    announce("comfy", "Installing torchaudio for ARM64/GB10 (required by T8 H3 upscaler).")
+    run([sys.executable, "-m", "pip", "install", "--no-cache-dir", "torchaudio"])
+    return True
+
+
 def refresh_h3_comfy_extension() -> bool:
     """Fast-forward the T8 H3 node used by source installations."""
+    installed_ta = ensure_arm64_torchaudio()
     comfy_dir = Path(os.environ.get("H3_COMFY_DIR", "/workspace/ComfyUI")).expanduser()
     extension = comfy_dir / "custom_nodes" / "comfyui-minimax-h3-audio-T8"
     if not (extension / ".git").is_dir():
@@ -245,7 +264,7 @@ def refresh_h3_comfy_extension() -> bool:
             "comfy",
             f"T8 extension is not a mutable Git checkout at {extension}; leaving immutable/container files intact.",
         )
-        return False
+        return installed_ta
     dirty = captured(["git", "status", "--porcelain", "--untracked-files=no"], cwd=extension)
     if dirty:
         raise ManagerError(

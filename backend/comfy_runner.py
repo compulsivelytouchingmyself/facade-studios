@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import platform
 import shlex
 import shutil
 import subprocess
@@ -222,10 +223,30 @@ async def ensure_comfy_ready(comfy_url: Optional[str] = None, timeout_sec: float
     )
 
 
+def _ensure_arm64_torchaudio() -> Optional[str]:
+    """Install torchaudio via plain pip on ARM64/GB10 when missing; never alter x86_64 pins."""
+    if platform.machine().lower() not in {"aarch64", "arm64"}:
+        return None
+    probe = subprocess.run(
+        [sys.executable, "-c", "import torchaudio"],
+        capture_output=True, text=True, check=False, timeout=30,
+    )
+    if probe.returncode == 0:
+        return None
+    subprocess.run(
+        [sys.executable, "-m", "pip", "install", "--no-cache-dir", "torchaudio"],
+        check=True, timeout=300,
+    )
+    return "installed torchaudio for ARM64/GB10"
+
+
 def _repair_h3_extension_and_restart() -> str:
     """Refresh compatible mutable Core/T8 checkouts and restart source-install workers."""
     extension = COMFY_DIR / "custom_nodes" / "comfyui-minimax-h3-audio-T8"
     details: list[str] = []
+    ta_detail = _ensure_arm64_torchaudio()
+    if ta_detail:
+        details.append(ta_detail)
     if (COMFY_DIR / ".git").is_dir():
         core_dirty = subprocess.run(
             ["git", "status", "--porcelain", "--untracked-files=no"],

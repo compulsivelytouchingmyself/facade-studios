@@ -132,3 +132,36 @@ def test_upscaler_is_reported_offline_without_taking_core_h3_offline():
     assert result["process_online"] is True
     assert result["node_registered"] is False
     assert comfy_runner.H3_UPSCALER_NODE in result["error"]
+
+
+def test_arm64_torchaudio_installs_via_plain_pip_when_missing():
+    completed_fail = type("Res", (), {"returncode": 1})()
+    completed_ok = type("Res", (), {"returncode": 0})()
+    with patch.object(comfy_runner.platform, "machine", return_value="aarch64"), patch.object(
+        comfy_runner.subprocess, "run", side_effect=[completed_fail, completed_ok]
+    ) as run_mock:
+        detail = comfy_runner._ensure_arm64_torchaudio()
+
+    assert detail == "installed torchaudio for ARM64/GB10"
+    assert run_mock.call_count == 2
+    assert run_mock.call_args_list[1].args[0] == [
+        comfy_runner.sys.executable, "-m", "pip", "install", "--no-cache-dir", "torchaudio"
+    ]
+
+
+def test_arm64_torchaudio_is_skipped_on_x86_64():
+    with patch.object(comfy_runner.platform, "machine", return_value="x86_64"), patch.object(
+        comfy_runner.subprocess, "run"
+    ) as run_mock:
+        detail = comfy_runner._ensure_arm64_torchaudio()
+
+    assert detail is None
+    run_mock.assert_not_called()
+
+
+def test_remote_setup_script_uses_plain_pip_on_arm64_and_keeps_x64_pin():
+    script = (Path(__file__).resolve().parents[1] / "deploy" / "remote_setup_gb10.sh").read_text(encoding="utf-8")
+    assert 'if [[ "$LLAMA_ARCH" == "arm64" ]]; then' in script
+    assert '"$PIP" install --no-cache-dir torchaudio' in script
+    assert '"torchaudio==${TORCH_BASE}" --index-url "https://download.pytorch.org/whl/${TORCH_CU}"' in script
+
