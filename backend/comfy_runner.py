@@ -109,6 +109,84 @@ def h3_continuation_frame_count(seconds: float, overlap_frames: int, fps: int = 
     return h3_frame_count(minimum_total / float(fps), fps)
 
 
+def compute_take_overlap_frames(
+    shot_mode: str,
+    shot_start_sec: float,
+    shot_overlap_frames: int,
+    take_clip_start_sec: Optional[float] = None,
+    fps: int = 24,
+) -> int:
+    """Return the exact frame offset where `shot_start_sec` begins inside a rendered take.
+
+    For takes rendered with exact `clip_start_sec` tracking (including PrefixStream
+    latent continuations that inherit the parent's full H3 lattice tail), this lands
+    on the exact `shot_start_sec` frame with zero seam skip and zero lip-sync drift.
+    Legacy takes without `clip_start_sec` fall back to `shot_overlap_frames`.
+    """
+    if shot_mode != "continue":
+        return 0
+    if take_clip_start_sec is not None:
+        return max(0, round((float(shot_start_sec) - float(take_clip_start_sec)) * fps))
+    return max(0, int(shot_overlap_frames))
+
+
+def plan_shot_audio_and_frames(
+    *,
+    shot_start_sec: float,
+    shot_duration_sec: float,
+    continuation_engine: Optional[str],
+    overlap_frames: int,
+    parent_clip_start_sec: Optional[float] = None,
+    parent_frame_count: Optional[int] = None,
+    fps: int = 24,
+) -> dict[str, Any]:
+    """Compute exact H3 lattice frames and soundtrack slice window for a shot.
+
+    Aligns `<Audio 1>` frame-for-frame with the full generated clip (including any
+    continuation overlap prefix and trailing H3 5+17k lattice frames):
+    - `latent` (PrefixStream): PrefixStream copies the last `ps_overlap` frames of the
+      parent's saved AV latent, so frame 0 of this clip is `parent_end_sec - ps_overlap/fps`.
+      Planning `frames` from `base_overlap + content_frames` keeps lattice padding bounded
+      in `[0, 16]` frames across arbitrarily long continuous chains with zero cumulative drift.
+    - `video` (MP4-tail fallback): parent tail ends at `shot_start_sec`, so frame 0 is
+      `shot_start_sec - overlap_frames/fps`.
+    - `None` (cut): frame 0 is `shot_start_sec`.
+    """
+    content_frames = max(1, round(float(shot_duration_sec) * fps))
+
+    if continuation_engine == "latent":
+        ps_overlap = int(_nearest_prefixstream_frames(overlap_frames))
+        if (
+            parent_clip_start_sec is not None
+            and parent_frame_count is not None
+            and int(parent_frame_count) > 0
+        ):
+            parent_end_sec = float(parent_clip_start_sec) + (int(parent_frame_count) / float(fps))
+            clip_start_sec = max(0.0, parent_end_sec - (ps_overlap / float(fps)))
+        else:
+            clip_start_sec = max(0.0, float(shot_start_sec) - (ps_overlap / float(fps)))
+        base_overlap = max(0, round((float(shot_start_sec) - clip_start_sec) * fps))
+        needed_frames = max(ps_overlap + 1, base_overlap + content_frames)
+        frames = h3_frame_count(needed_frames / float(fps), fps)
+        effective_overlap = ps_overlap
+    elif continuation_engine == "video":
+        effective_overlap = max(0, int(overlap_frames))
+        clip_start_sec = max(0.0, float(shot_start_sec) - (effective_overlap / float(fps)))
+        frames = h3_continuation_frame_count(shot_duration_sec, effective_overlap, fps)
+    else:
+        effective_overlap = 0
+        clip_start_sec = max(0.0, float(shot_start_sec))
+        frames = h3_frame_count(shot_duration_sec, fps)
+
+    audio_duration_sec = max(0.5, frames / float(fps))
+    return {
+        "frames": frames,
+        "clip_start_sec": clip_start_sec,
+        "audio_duration_sec": audio_duration_sec,
+        "effective_overlap": effective_overlap,
+    }
+
+
 def resolution_from_mp(megapixels: float, aspect_ratio: str) -> tuple[int, int]:
     """Snap width/height to multiples of 32 for the requested MP and aspect ratio."""
     ratios = {
@@ -421,25 +499,37 @@ async def comfy_object_info(node_name: Optional[str] = None, comfy_url: Optional
         return resp.json()
 
 
-def stage_file_to_comfy_input(src_path: str | Path, subdir: str = "h3_studio") -> str:
+def stage_file_to_comfy_input(
+    src_path: str | Path,
+    subdir: str = "h3_studio",
+    *,
+    force: bool = False,
+) -> str:
     """Copy a local asset into ComfyUI/input/<subdir>/ and return its relative name."""
     src = Path(src_path)
     target_dir = COMFY_INPUT_DIR / subdir
     target_dir.mkdir(parents=True, exist_ok=True)
     dst = target_dir / src.name
-    if not dst.exists() or dst.stat().st_size != src.stat().st_size:
+    if force or not dst.exists():
         shutil.copy2(src, dst)
+    else:
+        src_stat = src.stat()
+        dst_stat = dst.stat()
+        if dst_stat.st_size != src_stat.st_size or dst_stat.st_mtime_ns != src_stat.st_mtime_ns:
+            shutil.copy2(src, dst)
     return f"{subdir}/{src.name}"
 
 
 def slice_audio_ffmpeg(src_audio: Path, dst_wav: Path, start_sec: float, duration_sec: float) -> Path:
-    """Extract an exact audio slice from the album track as 48kHz stereo WAV."""
+    """Extract a sample-accurate audio slice from the album track as 48kHz stereo WAV."""
     dst_wav.parent.mkdir(parents=True, exist_ok=True)
+    # Place -ss after -i so compressed formats (MP3/AAC/OGG/Opus) decode accurately
+    # to the exact sample instead of snapping to packet boundaries.
     cmd = [
         "ffmpeg", "-y",
-        "-ss", f"{max(0.0, start_sec):.3f}",
-        "-t", f"{max(0.5, duration_sec):.3f}",
         "-i", str(src_audio),
+        "-ss", f"{max(0.0, float(start_sec)):.6f}",
+        "-t", f"{max(0.5, float(duration_sec)):.6f}",
         "-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le",
         str(dst_wav),
     ]
