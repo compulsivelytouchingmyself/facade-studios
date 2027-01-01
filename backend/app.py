@@ -36,6 +36,7 @@ from comfy_runner import (
     build_h3_workflow_graph,
     comfy_health,
     comfy_object_info,
+    compute_take_overlap_frames,
     extract_last_frame_ffmpeg,
     extract_tail_clip_ffmpeg,
     h3_continuation_frame_count,
@@ -47,6 +48,8 @@ from comfy_runner import (
     ensure_comfy_ready,
     ensure_h3_engine_ready,
     ensure_h3_upscaler_ready,
+    plan_shot_audio_and_frames,
+    probe_video_frame_count,
     resolution_from_mp,
     slice_audio_ffmpeg,
     stage_file_to_comfy_input,
@@ -445,16 +448,17 @@ def _probe_audio_duration(path: Path) -> float:
 
 
 def _mux_soundtrack_onto_take(video_src: Path, audio_src: Path, dst_mp4: Path, start_sec: float) -> None:
-    """Replace a take's generated audio with the exact aligned soundtrack segment."""
+    """Replace a take's generated audio with the exact sample-aligned soundtrack segment."""
     dst_mp4.parent.mkdir(parents=True, exist_ok=True)
-    audio_args = ["-ss", f"{max(0.0, start_sec):.3f}"] if start_sec > 0 else []
+    start = max(0.0, float(start_sec))
+    af_args = ["-af", f"atrim=start={start:.6f},asetpts=PTS-STARTPTS"] if start > 0 else []
     subprocess.run(
         [
             "ffmpeg", "-y",
             "-i", str(video_src),
-            *audio_args,
             "-i", str(audio_src),
             "-map", "0:v:0", "-map", "1:a:0",
+            *af_args,
             "-c:v", "copy", "-c:a", "aac", "-b:a", "256k", "-shortest",
             str(dst_mp4),
         ],
@@ -493,11 +497,91 @@ async def _render_single_shot(
         if asset and Path(asset.path).is_file():
             pic_rels.append(stage_file_to_comfy_input(asset.path, f"{project_id}/refs"))
 
+    prefixstream_ready = False
+    try:
+        ps_health = await h3_prefixstream_health(comfy_url=comfy_url)
+        prefixstream_ready = bool(ps_health.get("node_registered"))
+    except Exception:
+        prefixstream_ready = False
+
+    # Resolve continuation mode & exact parent timing BEFORE slicing album audio so
+    # `<Audio 1>` aligns frame-for-frame with the overlap prefix and full H3 lattice clip.
+    cont_rel: Optional[str] = None
+    cont_latent_path: Optional[str] = None
+    continuation_engine: Optional[Literal["latent", "video"]] = None
+    parent_clip_start_sec: Optional[float] = None
+    parent_frame_count: Optional[int] = None
+    if shot.mode == "continue" and shot.parent_shot_id and shot.parent_take_id:
+        parent_shot = next((s for s in proj.shots if s.id == shot.parent_shot_id), None)
+        if parent_shot:
+            parent_take = next((t for t in parent_shot.takes if t.id == shot.parent_take_id), None)
+            if (
+                prefixstream_ready
+                and parent_take
+                and parent_take.latent_path
+                and Path(parent_take.latent_path).is_file()
+            ):
+                cont_latent_path = str(parent_take.latent_path)
+                continuation_engine = "latent"
+                if parent_take.clip_start_sec is not None:
+                    parent_clip_start_sec = float(parent_take.clip_start_sec)
+                elif parent_shot.mode == "continue":
+                    parent_clip_start_sec = max(
+                        0.0, float(parent_shot.start_sec) - (max(0, int(parent_shot.overlap_frames)) / 24.0)
+                    )
+                else:
+                    parent_clip_start_sec = max(0.0, float(parent_shot.start_sec))
+                if parent_take.frame_count and int(parent_take.frame_count) > 0:
+                    parent_frame_count = int(parent_take.frame_count)
+                elif parent_take.video_path and Path(parent_take.video_path).is_file():
+                    try:
+                        parent_frame_count = probe_video_frame_count(Path(parent_take.video_path))
+                    except Exception:
+                        parent_frame_count = None
+                if not parent_frame_count:
+                    parent_frame_count = (
+                        h3_continuation_frame_count(parent_shot.duration_sec, parent_shot.overlap_frames)
+                        if parent_shot.mode == "continue"
+                        else h3_frame_count(parent_shot.duration_sec)
+                    )
+            elif parent_take and parent_take.video_path and Path(parent_take.video_path).is_file():
+                tail_mp4 = _project_dir(project_id) / "shots" / shot.id / "parent_tail.mp4"
+                parent_overlap = compute_take_overlap_frames(
+                    parent_shot.mode,
+                    parent_shot.start_sec,
+                    parent_shot.overlap_frames,
+                    parent_take.clip_start_sec,
+                )
+                parent_content_frames = max(1, round(float(parent_shot.duration_sec) * 24))
+                parent_end_frame = parent_overlap + parent_content_frames
+                extract_tail_clip_ffmpeg(
+                    Path(parent_take.video_path),
+                    tail_mp4,
+                    shot.overlap_frames,
+                    end_frame=parent_end_frame,
+                )
+                cont_rel = stage_file_to_comfy_input(tail_mp4, f"{project_id}/{shot.id}", force=True)
+                continuation_engine = "video"
+
+    # Compute exact H3 lattice frames and soundtrack alignment window (covering both
+    # any continuation overlap prefix and trailing 5+17k lattice frames).
+    timing_plan = plan_shot_audio_and_frames(
+        shot_start_sec=shot.start_sec,
+        shot_duration_sec=shot.duration_sec,
+        continuation_engine=continuation_engine,
+        overlap_frames=shot.overlap_frames,
+        parent_clip_start_sec=parent_clip_start_sec,
+        parent_frame_count=parent_frame_count,
+    )
+    frames = int(timing_plan["frames"])
+    clip_start_sec = float(timing_plan["clip_start_sec"])
+    audio_duration_sec = float(timing_plan["audio_duration_sec"])
+
     aud_rels: list[str] = []
     if shot.use_album_slice and proj.album_path and Path(proj.album_path).is_file():
         slice_wav = _project_dir(project_id) / "shots" / shot.id / "album_slice.wav"
-        slice_audio_ffmpeg(Path(proj.album_path), slice_wav, shot.start_sec, shot.duration_sec)
-        aud_rels.append(stage_file_to_comfy_input(slice_wav, f"{project_id}/{shot.id}"))
+        slice_audio_ffmpeg(Path(proj.album_path), slice_wav, clip_start_sec, audio_duration_sec)
+        aud_rels.append(stage_file_to_comfy_input(slice_wav, f"{project_id}/{shot.id}", force=True))
 
     for aid in shot.audio_asset_ids:
         asset = asset_map.get(aid)
@@ -514,51 +598,6 @@ async def _render_single_shot(
     prompt_text = _with_lora_keywords(
         prompt_text,
         [lora.name for lora in shot.loras if lora.enabled],
-    )
-
-    prefixstream_ready = False
-    try:
-        ps_health = await h3_prefixstream_health(comfy_url=comfy_url)
-        prefixstream_ready = bool(ps_health.get("node_registered"))
-    except Exception:
-        prefixstream_ready = False
-
-    cont_rel: Optional[str] = None
-    cont_latent_path: Optional[str] = None
-    continuation_engine: Optional[Literal["latent", "video"]] = None
-    if shot.mode == "continue" and shot.parent_shot_id and shot.parent_take_id:
-        parent_shot = next((s for s in proj.shots if s.id == shot.parent_shot_id), None)
-        if parent_shot:
-            parent_take = next((t for t in parent_shot.takes if t.id == shot.parent_take_id), None)
-            if (
-                prefixstream_ready
-                and parent_take
-                and parent_take.latent_path
-                and Path(parent_take.latent_path).is_file()
-            ):
-                cont_latent_path = str(parent_take.latent_path)
-                continuation_engine = "latent"
-            elif parent_take and parent_take.video_path and Path(parent_take.video_path).is_file():
-                tail_mp4 = _project_dir(project_id) / "shots" / shot.id / "parent_tail.mp4"
-                parent_overlap = max(0, int(parent_shot.overlap_frames)) if parent_shot.mode == "continue" else 0
-                parent_content_frames = max(1, round(float(parent_shot.duration_sec) * 24))
-                parent_end_frame = parent_overlap + parent_content_frames
-                extract_tail_clip_ffmpeg(
-                    Path(parent_take.video_path),
-                    tail_mp4,
-                    shot.overlap_frames,
-                    end_frame=parent_end_frame,
-                )
-                cont_rel = stage_file_to_comfy_input(tail_mp4, f"{project_id}/{shot.id}")
-                continuation_engine = "video"
-
-    # Continuation output begins with the preserved parent tail. Generate enough
-    # additional frames that trimming that prefix still leaves the full shot time.
-    has_continuation = bool(cont_latent_path or cont_rel)
-    frames = (
-        h3_continuation_frame_count(shot.duration_sec, shot.overlap_frames)
-        if has_continuation
-        else h3_frame_count(shot.duration_sec)
     )
 
     audio_loader_type = "VHS_LoadAudioUpload"
@@ -654,9 +693,7 @@ async def _render_single_shot(
             take_dir.mkdir(parents=True, exist_ok=True)
             dst_mp4 = take_dir / f"{take.id}.mp4"
             if shot.use_album_slice and proj.album_path and Path(proj.album_path).is_file():
-                overlap_sec = (max(0, int(shot.overlap_frames)) / 24.0) if has_continuation else 0.0
-                mux_start = max(0.0, float(shot.start_sec) - overlap_sec)
-                _mux_soundtrack_onto_take(Path(out_src), Path(proj.album_path), dst_mp4, mux_start)
+                _mux_soundtrack_onto_take(Path(out_src), Path(proj.album_path), dst_mp4, clip_start_sec)
             else:
                 shutil.copy2(out_src, dst_mp4)
             # Persist Pass-1 AV latent alongside the take when PrefixStream saved one.
@@ -671,6 +708,11 @@ async def _render_single_shot(
                         pass
                     take.latent_path = str(dst_latent)
             take.continuation_engine = continuation_engine
+            take.clip_start_sec = round(clip_start_sec, 6)
+            try:
+                take.frame_count = probe_video_frame_count(dst_mp4)
+            except Exception:
+                take.frame_count = frames
             last_png = take_dir / f"{take.id}_last.png"
             extract_last_frame_ffmpeg(dst_mp4, last_png)
 
@@ -1585,14 +1627,16 @@ async def shot_audio_preview(project_id: str, shot_id: str):
     if not proj.album_path or not Path(proj.album_path).is_file():
         raise HTTPException(status_code=404, detail="No album audio is loaded")
 
+    album_src = Path(proj.album_path)
     start_ms = round(shot.start_sec * 1000)
     duration_ms = round(shot.duration_sec * 1000)
     preview_dir = _project_dir(project_id) / "shots" / shot.id
     preview_path = preview_dir / f"audio_preview_{start_ms}_{duration_ms}.wav"
-    if not preview_path.is_file():
+    stale = not preview_path.is_file() or preview_path.stat().st_mtime_ns < album_src.stat().st_mtime_ns
+    if stale:
         await asyncio.to_thread(
             slice_audio_ffmpeg,
-            Path(proj.album_path),
+            album_src,
             preview_path,
             shot.start_sec,
             shot.duration_sec,
@@ -2466,10 +2510,18 @@ def _normalize_assembly_clip(
     keep_audio: bool = False,
     end_trim_frames: int = 0,
     target_size: Optional[tuple[int, int]] = None,
+    take: Optional[TakeResult] = None,
 ) -> None:
     """Remove a continuation prefix and produce exactly one shot's timeline frames."""
     total_frames = _probe_video_frame_count(src)
-    overlap = max(0, int(shot.overlap_frames) + int(shot.seam_trim_frames)) if shot.mode == "continue" else 0
+    base_overlap = compute_take_overlap_frames(
+        shot.mode,
+        shot.start_sec,
+        shot.overlap_frames,
+        take.clip_start_sec if take is not None else None,
+        fps=fps,
+    )
+    overlap = max(0, base_overlap + int(shot.seam_trim_frames)) if shot.mode == "continue" else 0
     start_frame = min(overlap, max(0, total_frames - 1))
     available_frames = max(1, total_frames - start_frame)
     base_content_frames = max(1, round(float(shot.duration_sec) * fps))
@@ -2581,12 +2633,26 @@ def preview_shot_seam(project_id: str, shot_id: str, payload: dict):
     prev_total = _probe_video_frame_count(prev_src)
     cur_total = _probe_video_frame_count(cur_src)
 
-    prev_overlap = max(0, int(prev_shot.overlap_frames) + int(prev_shot.seam_trim_frames)) if prev_shot.mode == "continue" else 0
+    prev_base_overlap = compute_take_overlap_frames(
+        prev_shot.mode,
+        prev_shot.start_sec,
+        prev_shot.overlap_frames,
+        prev_take.clip_start_sec,
+        fps=fps,
+    )
+    prev_overlap = max(0, prev_base_overlap + int(prev_shot.seam_trim_frames)) if prev_shot.mode == "continue" else 0
     prev_base_end = prev_overlap + max(1, round(float(prev_shot.duration_sec) * fps))
     prev_end = max(prev_overlap + 2, min(prev_total, prev_base_end + end_trim_val))
     prev_start = max(prev_overlap, prev_end - window_frames)
 
-    effective_overlap = max(0, int(shot.overlap_frames) + trim_val) if shot.mode == "continue" else 0
+    cur_base_overlap = compute_take_overlap_frames(
+        shot.mode,
+        shot.start_sec,
+        shot.overlap_frames,
+        cur_take.clip_start_sec,
+        fps=fps,
+    )
+    effective_overlap = max(0, cur_base_overlap + trim_val) if shot.mode == "continue" else 0
     cur_start = min(effective_overlap, max(0, cur_total - 1))
     cur_end = min(cur_total, cur_start + window_frames)
 
@@ -2675,13 +2741,13 @@ def preview_shot_seam(project_id: str, shot_id: str, payload: dict):
 @app.post("/api/projects/{project_id}/assemble", response_model=Project)
 def assemble_feature(project_id: str):
     proj = load_project(project_id)
-    approved_clips: list[tuple[Shot, Path]] = []
+    approved_clips: list[tuple[Shot, Path, TakeResult]] = []
     for s in sorted(proj.shots, key=lambda x: x.index):
         if not s.approved_take_id:
             continue
         t = next((tk for tk in s.takes if tk.id == s.approved_take_id), None)
         if t and t.video_path and Path(t.video_path).is_file():
-            approved_clips.append((s, Path(t.video_path)))
+            approved_clips.append((s, Path(t.video_path), t))
     if not approved_clips:
         _set_assembly_state(project_id, state="failed", percent=0, step="No approved takes to assemble.", error="No approved takes to assemble.")
         raise HTTPException(status_code=400, detail="No approved takes to assemble.")
@@ -2695,13 +2761,13 @@ def assemble_feature(project_id: str):
         segment_dir = out_dir / "segments"
         normalized_clips: list[Path] = []
         has_soundtrack = bool(proj.album_path and Path(proj.album_path).is_file())
-        dims = [d for _, clip in approved_clips if (d := _probe_video_dimensions(clip)) is not None]
+        dims = [d for _, clip, _ in approved_clips if (d := _probe_video_dimensions(clip)) is not None]
         target_size: Optional[tuple[int, int]] = None
         if dims:
             max_w = max(w for w, _ in dims)
             max_h = max(h for _, h in dims)
             target_size = (max_w + (max_w % 2), max_h + (max_h % 2))
-        for idx, (shot, clip) in enumerate(approved_clips):
+        for idx, (shot, clip, take) in enumerate(approved_clips):
             pct = 5 + int((idx / max(1, total)) * 75)
             _set_assembly_state(project_id, state="running", percent=pct, step=f"Normalizing shot {idx + 1}/{total} ({shot.title})…")
             normalized = segment_dir / f"{idx:04d}-{shot.id}.mp4"
@@ -2715,6 +2781,7 @@ def assemble_feature(project_id: str):
                 keep_audio=not has_soundtrack,
                 end_trim_frames=next_end_trim,
                 target_size=target_size,
+                take=take,
             )
             normalized_clips.append(normalized)
 
@@ -2735,14 +2802,14 @@ def assemble_feature(project_id: str):
             master = out_dir / "master_feature.mp4"
             _set_assembly_state(project_id, state="running", percent=92, step="Muxing soundtrack audio…")
             soundtrack_start = max(0.0, float(approved_clips[0][0].start_sec))
-            audio_input_args = ["-ss", f"{soundtrack_start:.3f}"] if soundtrack_start > 0 else []
+            af_args = ["-af", f"atrim=start={soundtrack_start:.6f},asetpts=PTS-STARTPTS"] if soundtrack_start > 0 else []
             _run_ffmpeg(
                 [
                     "ffmpeg", "-y",
                     "-i", str(video_only),
-                    *audio_input_args,
                     "-i", str(proj.album_path),
                     "-map", "0:v:0", "-map", "1:a:0",
+                    *af_args,
                     "-c:v", "copy", "-c:a", "aac", "-b:a", "256k", "-shortest",
                     str(master),
                 ],
