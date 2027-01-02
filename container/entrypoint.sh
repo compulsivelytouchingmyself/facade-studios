@@ -91,6 +91,7 @@ export H3_CREATIVE_LLM_MODEL="${H3_CREATIVE_LLM_MODEL:-gemma-3-4b-creative}"
 export H3_CREATIVE_MODEL_DIR="${H3_CREATIVE_MODEL_DIR:-$REWRITER_MODELS}"
 export H3_REWRITER_DIR="${H3_REWRITER_DIR:-/opt/h3-rewriter}"
 export H3_LLAMA_SERVER="${H3_LLAMA_SERVER:-/opt/h3-rewriter/llama-server}"
+export H3_PROMPT_REWRITER_IDLE_SEC="${H3_PROMPT_REWRITER_IDLE_SEC:-60}"
 export H3_CREATIVE_PID_FILE="${H3_CREATIVE_PID_FILE:-$FACADE_WORKSPACE/creative-expander.pid}"
 export H3_CREATIVE_MANAGED=1
 /opt/h3-rewriter/llama-server \

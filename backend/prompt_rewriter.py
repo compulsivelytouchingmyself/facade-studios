@@ -170,8 +170,13 @@ def build_comfy_rewriter_graph(
             "inputs": {"clip_name": model, "type": "minimax", "device": "default"},
         },
     }
+    acquire_node_id = str(len(graph) + 1)
+    graph[acquire_node_id] = {
+        "class_type": "FacadePromptResidencyAcquire",
+        "inputs": {"clip": ["1", 0]},
+    }
     text_inputs: dict[str, object] = {
-        "clip": ["1", 0],
+        "clip": [acquire_node_id, 0],
         "prompt": user_msg,
         "max_length": 4096,
         "sampling_mode": "off",
@@ -182,14 +187,19 @@ def build_comfy_rewriter_graph(
     }
     for idx, path in enumerate(picture_paths[:50], start=1):
         relative = stage_fn(path)
-        node_id = str(idx + 1)
+        node_id = str(len(graph) + 1)
         graph[node_id] = {"class_type": "LoadImage", "inputs": {"image": relative}}
         text_inputs[f"images.image{idx}"] = [node_id, 0]
 
     text_node_id = str(len(graph) + 1)
     graph[text_node_id] = {"class_type": "TextGenerateV2", "inputs": text_inputs}
+    release_node_id = str(len(graph) + 1)
+    graph[release_node_id] = {
+        "class_type": "FacadePromptResidencyRelease",
+        "inputs": {"source": [text_node_id, 0], "clip": [acquire_node_id, 0]},
+    }
     output_node_id = str(len(graph) + 1)
-    graph[output_node_id] = {"class_type": "PreviewAny", "inputs": {"source": [text_node_id, 0]}}
+    graph[output_node_id] = {"class_type": "PreviewAny", "inputs": {"source": [release_node_id, 0]}}
     return graph, output_node_id
 
 

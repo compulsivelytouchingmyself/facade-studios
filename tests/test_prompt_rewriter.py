@@ -157,6 +157,10 @@ non_diegetic_music: N/A"""
     assert graph["1"]["class_type"] == "CLIPLoader"
     assert graph["1"]["inputs"]["clip_name"] == COMFY_REWRITER_REF2VA
     assert graph["1"]["inputs"]["type"] == "minimax"
+    acquire_node_id = next(
+        node_id for node_id, node in graph.items()
+        if node["class_type"] == "FacadePromptResidencyAcquire"
+    )
 
     output_node = graph[captured["output_node"]]
     assert output_node["class_type"] == "PreviewAny"
@@ -164,9 +168,13 @@ non_diegetic_music: N/A"""
     assert output_node["inputs"]["source"] == [text_node_id, 0]
 
     text_node = graph[text_node_id]
-    assert text_node["class_type"] == "TextGenerateV2"
-    assert text_node["inputs"]["images.image1"] == ["2", 0]
-    assert "image1" not in text_node["inputs"]
+    assert text_node["class_type"] == "FacadePromptResidencyRelease"
+    generated_node_id = text_node["inputs"]["source"][0]
+    generated_node = graph[generated_node_id]
+    assert generated_node["class_type"] == "TextGenerateV2"
+    assert generated_node["inputs"]["clip"] == [acquire_node_id, 0]
+    assert generated_node["inputs"]["images.image1"] == ["3", 0]
+    assert "image1" not in generated_node["inputs"]
     assert source == "llm"
 
 
