@@ -50,6 +50,25 @@ def test_legacy_and_stacking():
         modes.with_acceleration("draft", manual)
 
 
+def test_gb10_uses_clean_base_for_legacy_and_explicit_speed(monkeypatch):
+    monkeypatch.setattr(modes, "enabled", lambda: True)
+    legacy = modes.configure(Shot(id="legacy", index=1), None)
+    assert legacy.model_name == modes.BASE
+    assert legacy.generation_mode == "production"
+    assert legacy.steps == 8
+    draft = modes.configure(Shot(id="draft", index=1), "draft")
+    assert draft.model_name == modes.BASE
+    assert draft.steps == 4
+    assert modes.with_acceleration(draft.generation_mode, [])
+
+
+def test_x64_does_not_replace_sulphur(monkeypatch):
+    monkeypatch.setattr(modes, "enabled", lambda: False)
+    shot = modes.configure(Shot(id="x64", index=1), None)
+    assert shot.model_name == modes.SULPHUR
+    assert shot.generation_mode is None
+
+
 def test_shots_and_batches(monkeypatch):
     project = Project(id="p", name="test", created_at="", updated_at="")
     monkeypatch.setattr(app, "load_project", lambda _: project)

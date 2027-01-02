@@ -652,9 +652,11 @@ async def _render_single_shot(
         })
         t0 = time.monotonic()
         try:
-            if shot.generation_mode:
-                if not modes.enabled():
+            if shot.generation_mode or modes.enabled():
+                if shot.generation_mode and not modes.enabled():
                     raise RuntimeError("This shot requires the GB10 generation profile.")
+                # Re-apply the host profile for legacy shots too. This makes
+                # old queued shots use the clean GB10 base and normal LoRA.
                 modes.configure(shot, shot.generation_mode)
                 # A pre-upgrade manager runs its old update code until the next invocation.
                 await asyncio.to_thread(modes.provision, COMFY_DIR / "models")

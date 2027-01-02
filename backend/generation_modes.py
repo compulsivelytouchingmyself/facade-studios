@@ -12,6 +12,7 @@ from typing import Literal
 Mode = Literal["draft", "production", "quality"]
 BASE = "Minimax-h3_SingularityV3_x_10ErosMaxRaw_ref2va_pruned_bf16.safetensors"
 BASE_REPO = "OliviaRossi/Minimax-H3-SingularityV3-x-10ErosMax-Ref2VA"
+SULPHUR = "Sulphur3_10ErosMax_SingularityV2_TriPRISM_TurboFusion_realism_int8_convrot.safetensors"
 TURBO_REPO = "lightx2v/Minimax-H3-Turbo-Fusion"
 SYSTEM_DIR = "facade_acceleration"
 PRESETS = {
@@ -44,9 +45,18 @@ def enabled() -> bool:
 
 
 def configure(shot, mode: Mode | None):
-    if mode:
-        shot.generation_mode = mode
+    """Apply the host model and optional speed profile to a shot."""
+    host_is_gb10 = enabled()
+    if host_is_gb10:
         shot.model_name = BASE
+        if mode is None:
+            mode = "production"
+    elif mode is not None:
+        # Explicit mode requests are still represented by the clean base; the
+        # API rejects them on x64 rather than silently running the wrong stack.
+        shot.model_name = BASE
+    if mode is not None:
+        shot.generation_mode = mode
         shot.steps, shot.sampler = PRESETS[mode]
         shot.scheduler = "simple"
     return shot
