@@ -75,6 +75,8 @@ RUN set -eux; \
 
 COPY --from=frontend /src/frontend/dist/ ./frontend/dist/
 COPY container/ ./container/
+RUN mkdir -p /opt/ComfyUI/custom_nodes/facade_residency && \
+    cp container/facade_residency.py /opt/ComfyUI/custom_nodes/facade_residency/__init__.py
 RUN chmod +x container/entrypoint.sh
 
 VOLUME ["/workspace"]

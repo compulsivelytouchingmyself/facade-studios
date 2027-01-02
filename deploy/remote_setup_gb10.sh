@@ -213,6 +213,11 @@ clone_node "https://github.com/Adudeguyman/ComfyUI-Fantastic-MiniMaxH3-PromptBui
 clone_node "https://github.com/knoic/ComfyUI-MiniMaxH3-PrefixStream.git" "ComfyUI-MiniMaxH3-PrefixStream"
 clone_node "https://github.com/rgthree/rgthree-comfy.git" "rgthree-comfy"
 
+# Facade-owned residency policy: keep H3 generation models hot and evict only
+# the native prompt-rewriter CLIP after its short idle window.
+mkdir -p "$CUSTOM_NODES/facade_residency"
+cp "$STUDIO_DIR/container/facade_residency.py" "$CUSTOM_NODES/facade_residency/__init__.py"
+
 # 3. Download arch/GPU-appropriate H3 models (skip if already present to save bandwidth)
 echo "[facade] Verifying / downloading exact H3 models..."
 "$PY" - "$COMFY_DIR" "$H3_TEXT_ENCODER" "$H3_PROMPT_REWRITER_BACKEND" <<'PY'
@@ -379,7 +384,7 @@ autostart=true
 autorestart=true
 stdout_logfile=/workspace/logs/h3-studio.log
 stderr_logfile=/workspace/logs/h3-studio.err.log
-environment=PYTHONUNBUFFERED="1",H3_COMFY_DIR="$COMFY_DIR",H3_DATA_ROOT="$DATA_ROOT",H3_LORA_DIR="$LORA_DIR",H3_COMFY_URL="http://127.0.0.1:8188",H3_COMFY_URLS="$COMFY_URLS",H3_PROMPT_REWRITER_BACKEND="$H3_PROMPT_REWRITER_BACKEND",H3_LLM_BASE_URL="http://127.0.0.1:8001/v1",H3_LLM_MODEL="h3-ref2va-rewriter",H3_CREATIVE_LLM_BASE_URL="http://127.0.0.1:8012/v1",H3_CREATIVE_LLM_MODEL="gemma-3-4b-creative",H3_CREATIVE_MODEL_DIR="$MODEL_DIR",H3_REWRITER_DIR="$REWRITER_DIR",H3_LLAMA_SERVER="$LLAMA_DIR/llama-server",H3_TEXT_ENCODER="$H3_TEXT_ENCODER"
+environment=PYTHONUNBUFFERED="1",H3_COMFY_DIR="$COMFY_DIR",H3_DATA_ROOT="$DATA_ROOT",H3_LORA_DIR="$LORA_DIR",H3_COMFY_URL="http://127.0.0.1:8188",H3_COMFY_URLS="$COMFY_URLS",H3_PROMPT_REWRITER_BACKEND="$H3_PROMPT_REWRITER_BACKEND",H3_PROMPT_REWRITER_IDLE_SEC="${H3_PROMPT_REWRITER_IDLE_SEC:-60}",H3_LLM_BASE_URL="http://127.0.0.1:8001/v1",H3_LLM_MODEL="h3-ref2va-rewriter",H3_CREATIVE_LLM_BASE_URL="http://127.0.0.1:8012/v1",H3_CREATIVE_LLM_MODEL="gemma-3-4b-creative",H3_CREATIVE_MODEL_DIR="$MODEL_DIR",H3_REWRITER_DIR="$REWRITER_DIR",H3_LLAMA_SERVER="$LLAMA_DIR/llama-server",H3_TEXT_ENCODER="$H3_TEXT_ENCODER"
 EOF
 
 REWRITER_AUTOSTART="false"
