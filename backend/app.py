@@ -964,9 +964,41 @@ async def _render_worker(comfy_url: str) -> None:
             render_queue.task_done()
 
 
+def _recover_interrupted_renders() -> None:
+    # The single Studio process owns an in-memory queue. After restart no
+    # worker can collect the old jobs, even if ComfyUI finishes independently.
+    for pattern in ("*/project.json", "*/scenes/*/project.json"):
+        for path in PROJECTS_DIR.glob(pattern):
+            try:
+                project = Project.model_validate_json(path.read_text(encoding="utf-8"))
+                if _project_json(project.id) != path:
+                    continue
+                changed = False
+                for shot in project.shots:
+                    pending = [t for t in shot.takes if t.status in ("queued", "running")]
+                    if not pending and shot.status != "rendering":
+                        continue
+                    for take in pending:
+                        take.status = "failed"
+                        take.error = ("Studio restarted before recording completion. "
+                                      "Check ComfyUI output for this take before retrying.")
+                    if shot.approved_take_id:
+                        shot.status = "approved"
+                    elif any(t.status == "completed" for t in shot.takes):
+                        shot.status = "ready"
+                    else:
+                        shot.status = "failed"
+                    changed = True
+                if changed:
+                    save_project(project)
+            except Exception:
+                logger.exception("Could not recover interrupted renders in %s", path)
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     PROJECTS_DIR.mkdir(parents=True, exist_ok=True)
+    _recover_interrupted_renders()
     _catalog_entries()
     workers = [asyncio.create_task(_render_worker(url)) for url in COMFY_URLS]
     yield
